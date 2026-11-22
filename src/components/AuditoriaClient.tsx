@@ -755,8 +755,9 @@ export default function AuditoriaClient() {
     setDescargandoFotos(true);
     try {
       const zip = new JSZip();
-      const carpeta = zip.folder(`Contrato_${reporteOrden.contrato}_OT_${reporteOrden.orden_trabajo}`);
-      if (!carpeta) return;
+      // Fotos sueltas en la raíz del ZIP: al extraer queda una sola carpeta (la del nombre del ZIP)
+      const nombreBase = `Contrato_${reporteOrden.contrato}_OT_${reporteOrden.orden_trabajo}`;
+      const carpeta = zip;
       let descargadas = 0;
       for (let i = 0; i < fotosOrden.length; i++) {
         try {
@@ -773,7 +774,7 @@ export default function AuditoriaClient() {
         return;
       }
       const contenido = await zip.generateAsync({ type: 'blob' });
-      saveAs(contenido, `Fotos_OT_${reporteOrden.orden_trabajo}.zip`);
+      saveAs(contenido, `${nombreBase}.zip`);
     } catch (err) {
       console.error('Error generando ZIP de la orden', err);
       alert('Hubo un error al generar el archivo ZIP.');
