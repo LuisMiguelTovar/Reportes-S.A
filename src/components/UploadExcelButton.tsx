@@ -289,6 +289,75 @@ const areaDeUnidad = (unidad: unknown): string => {
   return 'SIN';
 };
 
+// ─── Depuración del HTML para imprimir ───────────────────────────────
+
+interface FilaDepuracion {
+  pagina: string;            // HTML de la orden (con su salto de página)
+  orden: string | null;      // null = trozo sin orden (se conserva siempre)
+  contrato: string;
+  yaImpresa: boolean;        // ya estaba en la app y entregada / cerrada
+  cargada: boolean;          // ya existía en la app
+  detalle: string;           // texto del reporte
+  etiqueta?: 'asig' | 'sin' | 'efe' | 'inc' | 'prog';
+}
+
+interface Depuracion {
+  nombreArchivo: string;
+  prefix: string;
+  suffix: string;
+  filas: FilaDepuracion[];
+  incluir: Set<string>;      // órdenes ya impresas que se imprimirán de todos modos
+}
+
+const MARCADOR_PAGINA = /<H1[^>]*class\s*=\s*["']?SaltoDePagina["']?[^>]*>[\s\S]*?<\/H1>/gi;
+
+/** Parte el HTML en: encabezado, una pieza por orden (incluye su salto de página) y cierre. */
+const partirHtml = (html: string) => {
+  const body = /<body[^>]*>/i.exec(html);
+  const inicio = body ? body.index + body[0].length : 0;
+  const prefix = html.slice(0, inicio);
+  const cuerpo = html.slice(inicio);
+  const paginas: string[] = [];
+  const re = new RegExp(MARCADOR_PAGINA.source, 'gi');
+  let ultimo = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(cuerpo)) !== null) {
+    paginas.push(cuerpo.slice(ultimo, m.index + m[0].length));
+    ultimo = m.index + m[0].length;
+  }
+  let suffix = cuerpo.slice(ultimo);
+  // Última orden sin salto de página al final
+  const cierre = suffix.search(/<\/body>/i);
+  const restoAntes = cierre >= 0 ? suffix.slice(0, cierre) : suffix;
+  if (normalizarTexto(decodeHtmlEntities(restoAntes)).includes('numero de la orden')) {
+    paginas.push(restoAntes);
+    suffix = cierre >= 0 ? suffix.slice(cierre) : '';
+  }
+  return { prefix, paginas, suffix };
+};
+
+/** El HTML original muestra el comentario en un cuadro de alto fijo y sin scroll, por eso se corta
+ *  y deja saltos de línea sueltos. Lo cambia por un solo párrafo que usa exactamente el mismo alto
+ *  del cuadro original, así la orden nunca ocupa más hojas que antes. Si el texto no cabe, el
+ *  sobrante se pierde con "…". */
+const completarObservacion = (pagina: string) =>
+  pagina.replace(/(<textarea[^>]*>)([\s\S]*?)<\/textarea>/gi, (_m, apertura: string, contenido: string) => {
+    const alto = parseInt(/height:\s*(\d+)px/i.exec(apertura)?.[1] || '60', 10);
+    const lineas = Math.max(1, Math.floor(alto / 16));
+    const parrafo = contenido.replace(/</g, '&lt;').replace(/\s+/g, ' ').trim();
+    return `<div style="width:800px;height:${alto}px;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:normal;word-wrap:break-word;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:${lineas};overflow:hidden;">${parrafo}</div>`;
+  });
+
+const textoCreado = (iso?: string | null) => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  const zona = { timeZone: 'America/Bogota' } as const;
+  const hora = d.toLocaleTimeString('es-CO', { ...zona, hour: 'numeric', minute: '2-digit', hour12: true });
+  const esHoy = d.toLocaleDateString('es-CO', zona) === new Date().toLocaleDateString('es-CO', zona);
+  return esHoy ? `hoy a las ${hora}` : `el ${d.toLocaleDateString('es-CO', { ...zona, day: 'numeric', month: 'short' })} a las ${hora}`;
+};
+
 interface UploadExcelButtonProps {
   onUploadSuccess?: () => void;
 }
@@ -298,6 +367,7 @@ export default function UploadExcelButton({ onUploadSuccess }: UploadExcelButton
   const { area: areaArchivo } = useArea();
   const inputRef = useRef<HTMLInputElement>(null);
   const router = useRouter();
+  const [depuracion, setDepuracion] = useState<Depuracion | null>(null);
 
   const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -343,7 +413,7 @@ export default function UploadExcelButton({ onUploadSuccess }: UploadExcelButton
 
         const { data: ordenesExistentes, error: fetchError } = await supabase
           .from('ordenes')
-          .select('orden_trabajo')
+          .select('orden_trabajo, contrato, estado, id_tecnico_asignado, creado_en, fecha_cierre')
           .in('orden_trabajo', htmlOrdenIds);
 
         if (fetchError) throw fetchError;
@@ -482,6 +552,38 @@ export default function UploadExcelButton({ onUploadSuccess }: UploadExcelButton
           duration: hayAlertas ? 20000 : 4000,
           style: { whiteSpace: 'pre-line', maxWidth: 620 },
         });
+
+        // ─── Depuración para imprimir (no bloquea la carga si algo falla) ───
+        try {
+          const previas = new Map<string, { estado?: string; id_tecnico_asignado?: string | null; creado_en?: string | null; fecha_cierre?: string | null }>();
+          (ordenesExistentes || []).forEach((o: any) => previas.set(String(o.orden_trabajo), o));
+          const idsTec = Array.from(new Set((ordenesExistentes || []).map((o: any) => o.id_tecnico_asignado).filter(Boolean)));
+          const nombresTec = new Map<string, string>();
+          if (idsTec.length > 0) {
+            const { data: perf } = await supabase.from('perfiles').select('id_usuario, nombre').in('id_usuario', idsTec);
+            (perf || []).forEach((p: any) => nombresTec.set(p.id_usuario, p.nombre));
+          }
+          const partes = partirHtml(text);
+          const filas: FilaDepuracion[] = partes.paginas.map(pagina => {
+            const esOrden = normalizarTexto(decodeHtmlEntities(pagina)).includes('numero de la orden');
+            if (!esOrden) return { pagina, orden: null, contrato: '', yaImpresa: false, cargada: false, detalle: '' };
+            const o = mapHtmlFieldsToOrden(extractFieldsFromPage(pagina));
+            const orden = String(o.orden_trabajo || '');
+            const previa = orden ? previas.get(orden) : undefined;
+            if (!previa) return { pagina, orden, contrato: String(o.contrato || ''), yaImpresa: false, cargada: false, detalle: 'Nueva' };
+            const tecnico = previa.id_tecnico_asignado ? (nombresTec.get(previa.id_tecnico_asignado) || 'un técnico') : '';
+            const cerrada = previa.estado === 'Efectiva' || previa.estado === 'Cancelada';
+            const yaImpresa = true; // cualquier orden que ya estaba en la app (asignada o no, abierta o cerrada) ya se imprimió
+            const partesTxt = [`Subida ${textoCreado(previa.creado_en)}`.trim()];
+            partesTxt.push(tecnico ? `Técnico: ${tecnico}` : 'Todavía no tiene técnico');
+            if (cerrada) partesTxt.push(`Cerrada ${textoCreado(previa.fecha_cierre)}`);
+            const etiqueta: FilaDepuracion['etiqueta'] = cerrada ? (previa.estado === 'Efectiva' ? 'efe' : 'inc') : previa.estado === 'Programada' ? 'prog' : tecnico ? 'asig' : 'sin';
+            return { pagina, orden, contrato: String(o.contrato || ''), yaImpresa, cargada: true, detalle: partesTxt.join(' · '), etiqueta };
+          });
+          setDepuracion({ nombreArchivo: file.name, prefix: partes.prefix, suffix: partes.suffix, filas, incluir: new Set() });
+        } catch (err) {
+          console.error('No se pudo preparar la depuración del HTML:', err);
+        }
 
       } else {
         // ─── Flujo Excel (lógica original) ─────────────────────
@@ -688,8 +790,132 @@ export default function UploadExcelButton({ onUploadSuccess }: UploadExcelButton
     }
   };
 
+  const generarHtmlDepurado = (d: Depuracion) =>
+    d.prefix +
+    d.filas
+      .filter(f => f.orden === null || !f.yaImpresa || d.incluir.has(f.orden))
+      .map(f => completarObservacion(f.pagina))
+      .join('') +
+    d.suffix;
+
+  const blobDepurado = (d: Depuracion) => new Blob([generarHtmlDepurado(d)], { type: 'text/html;charset=utf-8' });
+
+  const descargarDepurado = () => {
+    if (!depuracion) return;
+    const url = URL.createObjectURL(blobDepurado(depuracion));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = depuracion.nombreArchivo.replace(/\.(html?|HTML?)$/, '') + '_depurado.html';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  };
+
+  const abrirParaImprimir = () => {
+    if (!depuracion) return;
+    const url = URL.createObjectURL(blobDepurado(depuracion));
+    window.open(url, '_blank');
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  };
+
+  const alternarImpresion = (orden: string) =>
+    setDepuracion(d => {
+      if (!d) return d;
+      const incluir = new Set(d.incluir);
+      if (incluir.has(orden)) incluir.delete(orden); else incluir.add(orden);
+      return { ...d, incluir };
+    });
+
+  const filasOrden = depuracion ? depuracion.filas.filter(f => f.orden !== null) : [];
+  const yaImpresas = filasOrden.filter(f => f.yaImpresa);
+  const aImprimir = depuracion ? filasOrden.filter(f => !f.yaImpresa || depuracion.incluir.has(f.orden as string)).length : 0;
+
   return (
     <div className="flex items-center gap-3">
+      {depuracion && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/50 p-4" role="dialog" aria-modal="true" aria-labelledby="depuracion-titulo">
+          <div className="bg-white rounded-[20px] shadow-2xl ring-1 ring-slate-900/5 w-full max-w-[580px] max-h-[92vh] flex flex-col overflow-hidden">
+            <div className="px-7 pt-6 pb-5 flex items-start gap-4">
+              <div aria-hidden="true" className="w-11 h-11 rounded-xl bg-blue-50 grid place-items-center shrink-0">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#2563EB" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M7 9V3h10v6" /><rect x="3" y="9" width="18" height="9" rx="2" /><path d="M7 14h10v7H7z" /></svg>
+              </div>
+              <div className="flex-1 min-w-0">
+                <h2 id="depuracion-titulo" className="text-xl font-bold text-slate-900 tracking-tight leading-tight">Listo para imprimir</h2>
+                <p className="mt-1 text-sm leading-relaxed text-slate-600">
+                  {filasOrden.length} {filasOrden.length === 1 ? 'orden' : 'órdenes'} en el archivo.{yaImpresas.length > 0 ? ' Quité las que ya se imprimieron para que no salgan repetidas.' : ' Ninguna se había impreso antes.'}
+                </p>
+              </div>
+              <button type="button" aria-label="Cerrar" onClick={() => setDepuracion(null)} className="w-11 h-11 -mt-2 -mr-3 grid place-items-center rounded-xl hover:bg-slate-100 shrink-0">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#64748B" strokeWidth="2" strokeLinecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
+              </button>
+            </div>
+
+            <div className="px-7 pb-5 grid grid-cols-2 gap-3">
+              <div className="rounded-2xl bg-green-50 px-4 py-3.5">
+                <div className="text-[28px] leading-none font-bold text-green-800 tabular-nums">{filasOrden.length - yaImpresas.length}</div>
+                <div className="mt-1.5 text-[13px] font-medium text-green-800">Por imprimir</div>
+              </div>
+              <div className="rounded-2xl bg-amber-50 px-4 py-3.5">
+                <div className="text-[28px] leading-none font-bold text-amber-800 tabular-nums">{yaImpresas.length}</div>
+                <div className="mt-1.5 text-[13px] font-medium text-amber-800">Ya impresas</div>
+              </div>
+            </div>
+
+            {yaImpresas.length > 0 && (
+              <>
+                <div className="border-t border-slate-200 px-7 pt-[18px] pb-1.5 flex items-baseline justify-between gap-3">
+                  <div>
+                    <div className="text-sm font-semibold text-slate-900">Ya impresas</div>
+                    <div className="text-[13px] text-slate-500 mt-0.5">Marca solo las que quieras imprimir otra vez.</div>
+                  </div>
+                  <div className="flex gap-1 shrink-0">
+                    <button type="button" className="h-11 px-2.5 rounded-[10px] text-[13px] font-semibold text-blue-600 hover:bg-blue-50" onClick={() => setDepuracion(d => d && ({ ...d, incluir: new Set(yaImpresas.map(f => f.orden as string)) }))}>Todas</button>
+                    <button type="button" className="h-11 px-2.5 rounded-[10px] text-[13px] font-semibold text-blue-600 hover:bg-blue-50" onClick={() => setDepuracion(d => d && ({ ...d, incluir: new Set() }))}>Ninguna</button>
+                  </div>
+                </div>
+                <ul className="px-7 pt-2 pb-5 flex flex-col gap-2 overflow-y-auto min-h-0 flex-1">
+                  {yaImpresas.map(f => {
+                    const marcada = depuracion.incluir.has(f.orden as string);
+                    const tag = {
+                      asig: ['Asignada', 'bg-blue-100 text-blue-800'],
+                      sin: ['Sin técnico', 'bg-slate-100 text-slate-600'],
+                      efe: ['Cerrada · Efectiva', 'bg-green-100 text-green-800'],
+                      inc: ['Cerrada · Incumplida', 'bg-red-100 text-red-800'],
+                      prog: ['Programada', 'bg-amber-100 text-amber-800'],
+                    }[f.etiqueta || 'asig'];
+                    return (
+                      <li key={f.orden as string}>
+                        <label className={`flex items-start gap-3.5 px-4 py-3.5 min-h-11 rounded-[14px] border cursor-pointer ${marcada ? 'border-blue-600 bg-blue-50' : 'border-slate-200 bg-white hover:bg-slate-50'}`}>
+                          <input type="checkbox" className="mt-px h-5 w-5 shrink-0 accent-blue-600" checked={marcada} onChange={() => alternarImpresion(f.orden as string)} aria-label={`Imprimir de nuevo la orden ${f.orden}`} />
+                          <span className="flex-1 min-w-0 flex flex-col gap-1.5">
+                            <span className="flex items-center justify-between gap-3 flex-wrap">
+                              <span className="text-[15px] font-semibold text-slate-900 tabular-nums">Orden {f.orden}{f.contrato && <span className="font-normal text-slate-500"> · Contrato {f.contrato}</span>}</span>
+                              <span className={`inline-flex items-center h-[22px] px-2.5 rounded-full text-xs font-semibold whitespace-nowrap ${tag[1]}`}>{tag[0]}</span>
+                            </span>
+                            <span className="text-[13px] leading-snug text-slate-600">{f.detalle}</span>
+                          </span>
+                        </label>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </>
+            )}
+
+            <div className="border-t border-slate-200 bg-slate-50 px-7 py-4 flex flex-wrap items-center justify-between gap-4">
+              <div className="text-[13px] leading-snug text-slate-600">
+                <b className="text-slate-900 tabular-nums">{aImprimir}</b> de {filasOrden.length} se imprimirán<br />Las observaciones salen completas
+              </div>
+              <div className="flex gap-2">
+                <button type="button" disabled={aImprimir === 0} onClick={abrirParaImprimir} className="h-11 px-4 rounded-xl border border-slate-300 bg-white text-sm font-semibold text-slate-900 hover:bg-slate-50 disabled:opacity-40">Abrir para imprimir</button>
+                <button type="button" disabled={aImprimir === 0} onClick={descargarDepurado} className="h-11 px-[18px] rounded-xl bg-blue-600 hover:bg-blue-700 text-sm font-semibold text-white inline-flex items-center gap-2 disabled:opacity-40">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 4v11M7 11l5 5 5-5M5 20h14" /></svg>
+                  Descargar HTML
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
       <input
         type="file"
         ref={inputRef}

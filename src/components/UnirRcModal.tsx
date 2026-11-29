@@ -21,6 +21,7 @@ type Fila = {
   estado: EstadoFila;
   cands: Cand[];
   elegida: string;
+  sel?: boolean; // decisión del usuario; si no existe, se usa el valor por defecto
   mensaje?: string;
   fotosOk?: number;
   fotosFallo?: number;
@@ -173,11 +174,20 @@ export default function UnirRcModal({ area, onClose }: { area: string | null; on
     cambiar(f.id, { elegida: orden, estado: c.fotos.length > 0 ? 'lista' : 'sinfotos' });
   };
 
-  const aProcesar = useMemo(() => filas.filter((f) => f.estado === 'lista' || (incluirSinFotos && f.estado === 'sinfotos')), [filas, incluirSinFotos]);
+  const elegible = (f: Fila) => f.estado === 'lista' || f.estado === 'sinfotos';
+  const marcada = (f: Fila) => f.sel ?? (f.estado === 'lista' || (f.estado === 'sinfotos' && incluirSinFotos));
+  const aProcesar = useMemo(() => filas.filter((f) => elegible(f) && marcada(f)), [filas, incluirSinFotos]); // eslint-disable-line react-hooks/exhaustive-deps
   const cuenta = (e: EstadoFila) => filas.filter((f) => f.estado === e).length;
   const esProblema = (f: Fila) => !['lista', 'hecha', 'procesando'].includes(f.estado);
   const problemas = filas.filter(esProblema).length;
   const visibles = soloProblemas ? filas.filter(esProblema) : filas;
+  const elegiblesVisibles = visibles.filter(elegible);
+  const todasMarcadas = elegiblesVisibles.length > 0 && elegiblesVisibles.every(marcada);
+  const algunaMarcada = elegiblesVisibles.some(marcada);
+  const marcarVisibles = (valor: boolean) => {
+    const ids = new Set(elegiblesVisibles.map((f) => f.id));
+    setFilas((prev) => prev.map((f) => (ids.has(f.id) ? { ...f, sel: valor } : f)));
+  };
 
   const descargarReporte = () => {
     const filasReporte = filas.map((f) => {
@@ -319,7 +329,7 @@ export default function UnirRcModal({ area, onClose }: { area: string | null; on
     { n: cuenta('error'), c: '#475569', t: 'Con error' },
   ];
 
-  const COLS = '120px minmax(0,1fr) 190px minmax(0,1.3fr)';
+  const COLS = '28px 110px minmax(0,1fr) 190px minmax(0,1.3fr)';
 
   return (
     <div className="reporte-overlay fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4" onMouseDown={(e) => { if (e.target === e.currentTarget && !generando) onClose(); }}>
@@ -446,14 +456,25 @@ export default function UnirRcModal({ area, onClose }: { area: string | null; on
               {/* Tabla */}
               <div style={{ border: '1px solid #E3E9F4', borderRadius: 16, overflow: 'hidden' }}>
                 <div style={{ display: 'grid', gridTemplateColumns: COLS, gap: 12, padding: '10px 16px', fontSize: 12, fontWeight: 700, letterSpacing: '0.04em', textTransform: 'uppercase', color: '#475569', background: '#F8FAFC', borderBottom: '1px solid #E3E9F4' }}>
-                  <span>Contrato</span><span>Archivo</span><span>Estado</span><span>Orden y fotos</span>
+                  <span>
+                    <input type="checkbox" aria-label="Marcar o desmarcar todas las que se pueden generar" disabled={generando || elegiblesVisibles.length === 0} checked={todasMarcadas}
+                      ref={(el) => { if (el) el.indeterminate = algunaMarcada && !todasMarcadas; }}
+                      onChange={(e) => marcarVisibles(e.target.checked)} style={{ width: 18, height: 18, accentColor: '#1D4ED8', cursor: 'pointer' }} />
+                  </span><span>Contrato</span><span>Archivo</span><span>Estado</span><span>Orden y fotos</span>
                 </div>
+                <div style={{ maxHeight: 'min(440px, calc(var(--alto-pantalla, 100vh) * 0.5))', overflowY: 'auto' }}>
                 {visibles.length === 0 && <p style={{ margin: 0, padding: '18px 16px', fontSize: 14, color: '#475569' }}>No hay casos con problemas.</p>}
                 {visibles.map((f) => {
                   const e = COL[f.estado];
                   const cand = f.cands.find((c) => c.orden === f.elegida);
                   return (
                     <div key={f.id} style={{ display: 'grid', gridTemplateColumns: COLS, gap: 12, alignItems: 'center', minHeight: 58, padding: '4px 16px', borderBottom: '1px solid #F1F5F9', fontSize: 14, color: '#334155', background: f.estado === 'hecha' ? '#FAFFFB' : undefined }}>
+                      <span>
+                        {elegible(f) && (
+                          <input type="checkbox" aria-label={`Generar el PDF del contrato ${f.contrato}`} disabled={generando} checked={marcada(f)}
+                            onChange={(ev) => cambiar(f.id, { sel: ev.target.checked })} style={{ width: 18, height: 18, accentColor: '#1D4ED8', cursor: 'pointer' }} />
+                        )}
+                      </span>
                       <span style={{ fontWeight: 700, color: '#0F2A5C', fontVariantNumeric: 'tabular-nums' }}>{f.contrato ?? '—'}</span>
                       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: '#475569' }} title={f.archivo.name}>{f.archivo.name}</span>
                       <span>
@@ -490,6 +511,7 @@ export default function UnirRcModal({ area, onClose }: { area: string | null; on
                     </div>
                   );
                 })}
+                </div>
               </div>
             </>
           )}
@@ -507,8 +529,8 @@ export default function UnirRcModal({ area, onClose }: { area: string | null; on
             )}
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 14 }}>
               <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 14, color: '#334155', cursor: 'pointer' }}>
-                <input type="checkbox" checked={incluirSinFotos} disabled={generando} onChange={(e) => setIncluirSinFotos(e.target.checked)} style={{ width: 18, height: 18, accentColor: '#1D4ED8' }} />
-                Incluir también los que no tienen fotos (solo el RC)
+                <input type="checkbox" checked={incluirSinFotos} disabled={generando} onChange={(e) => { setIncluirSinFotos(e.target.checked); setFilas((prev) => prev.map((f) => (f.estado === 'sinfotos' ? { ...f, sel: undefined } : f))); }} style={{ width: 18, height: 18, accentColor: '#1D4ED8' }} />
+                Marcar también los que no tienen fotos (solo el RC)
               </label>
               <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 12 }}>
                 {generando && <span style={{ fontSize: 14, color: '#475569', fontVariantNumeric: 'tabular-nums' }}>{progreso.hecho} de {progreso.total}</span>}

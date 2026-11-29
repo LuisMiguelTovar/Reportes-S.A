@@ -13,6 +13,7 @@ import {
   formatoFechaHora,
   marcarSmartflex,
   quitarSmartflex,
+  avisarCambioSmartflex,
   tomarOrdenPorAbrir,
   EVENTO_ABRIR_ORDEN,
 } from '@/lib/smartflex';
@@ -67,6 +68,7 @@ type HistorialEntry = {
   usuario: string;
   rol?: string;
   atendido_por?: string;
+  causal_codigo?: string;
   fecha_programada?: string;
   fecha: string;
   autor_nombre?: string;
@@ -857,7 +859,8 @@ export default function DespachoTableClient() {
     let observacion = (entry.comentario ?? '').replace(/\s*\n+\s*/g, ' ');
     if (esProgramada) observacion = observacion.replace(/\s*Atendido por:?\s*/gi, ' atiende ').replace(/\s{2,}/g, ' ');
     observacion = observacion.trim();
-    let texto = `${fecha} · ${entry.autor_nombre || entry.usuario}`;
+    const etiquetaRotura = entry.causal_codigo === 'ROTURA' ? 'Requiere permiso de rotura · ' : '';
+    let texto = `${fecha} · ${etiquetaRotura}${entry.autor_nombre || entry.usuario}`;
     if (observacion) texto += ` / ${observacion}`;
     if (esProgramada) {
       if (entry.atendido_por && !/atiende/i.test(observacion)) texto += ` atiende ${entry.atendido_por}`;
@@ -1055,6 +1058,11 @@ export default function DespachoTableClient() {
       if (nuevoEstado === 'Programada' && nuevaFechaProgramada) {
         historialRow.fecha_programada = nuevaFechaProgramada;
       }
+      // Los comentarios del administrador también hay que registrarlos en Open Smartflex:
+      // quedan "pendientes" hasta marcarlos como registrados (Efectiva no se controla).
+      if (nuevoComentario.trim() && nuevoEstado !== 'Efectiva') {
+        historialRow.smartflex = 'pendiente';
+      }
 
       const { error: insertError } = await supabase
         .from('historial_ordenes')
@@ -1085,6 +1093,8 @@ export default function DespachoTableClient() {
         setIsGuardando(false);
         return;
       }
+
+      avisarCambioSmartflex();
 
       // 4. Limpiar formulario
       setNuevoComentario('');
@@ -3125,6 +3135,7 @@ export default function DespachoTableClient() {
                                     {/* Texto plano — fecha, causal y técnico ya están en el encabezado de la tarjeta */}
                                     {entry.comentario ? (
                                       <p style={{ fontSize: '14px', color: '#24324A', lineHeight: 1.7, whiteSpace: 'pre-wrap', margin: 0 }}>
+                                        {entry.causal_codigo === 'ROTURA' && <strong style={{ fontWeight: 600, color: '#1B3C6B' }}>Requiere permiso de rotura · </strong>}
                                         {(entry.estado === 'Programada' ? entry.comentario.replace(/\s*\n+\s*/g, ' ').replace(/\s*Atendido por:?\s*/gi, ' atiende ').replace(/\s{2,}/g, ' ') : entry.comentario.replace(/\s*\n+\s*/g, ' ')).trim()}
                                       </p>
                                     ) : (

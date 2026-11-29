@@ -72,6 +72,7 @@ const causalLabelPorCodigo: Record<string, string> = {
   '9584': 'Trabajo ejecutado por tercero',
   '9589': 'Usuario no autoriza',
   '3357': 'Trabajo no ejecutado',
+  'ROTURA': 'Requiere permiso de rotura',
 };
 
 type FiltrosCol = {
@@ -157,7 +158,7 @@ export default function AuditoriaClient() {
     (codigo: string) => {
       const label = causalLabelCombinado[codigo];
       if (!label) return codigo;
-      return codigo.startsWith('RI-') ? label : `${codigo}-${label}`;
+      return codigo.startsWith('RI-') || codigo === 'ROTURA' ? label : `${codigo}-${label}`;
     },
     [causalLabelCombinado]
   );
@@ -429,7 +430,11 @@ export default function AuditoriaClient() {
         const progTxt = fy && fm && fd && !/programada para/i.test(obs) ? ` / programada para el ${fd}/${fm}/${fy}` : '';
         return `${fecha} · ${tecnico} / ${obs}${progTxt}`;
       }
-      return `${fecha} · ${badgeLabel}${causalEntrada ? ` (${causalEntrada})` : ''} · ${tecnico} / ${obs}`;
+      // Redes internas: no se escribe «Incumplida», solo el motivo (ej. «Cliente aplaza»).
+      const etiquetaEstado = area === 'RI' && (h.estado === 'Cancelada' || h.estado === 'Incumplida')
+        ? causalEntrada
+        : `${badgeLabel}${causalEntrada ? ` (${causalEntrada})` : ''}`;
+      return `${fecha} · ${etiquetaEstado ? `${etiquetaEstado} · ` : ''}${tecnico} / ${obs}`;
     }
 
     if (h.estado === 'Efectiva') {
@@ -444,6 +449,9 @@ export default function AuditoriaClient() {
       const causalTexto = h.causal_codigo && causalLabelCombinado[h.causal_codigo]
         ? textoCausalObservacion(String(h.causal_codigo))
         : (h.causal_codigo || '');
+      if (area === 'RI') {
+        return `${fecha} · Técnico: ${tecnico}${causalTexto ? ` / Causal: ${causalTexto}` : ''}`;
+      }
       return `${fecha} · Técnico: ${tecnico}${causalTexto ? ` / Orden incumplida - Causal: ${causalTexto}` : ' / Orden incumplida'}`;
     }
 
@@ -1112,7 +1120,7 @@ export default function AuditoriaClient() {
     const exportData = allFiltered.map((row: any, idx: number) => {
       const cierre = cierrePorOrden[row.orden_trabajo];
       const causalTexto = cierre?.causal_codigo && causalLabelCombinado[cierre.causal_codigo]
-        ? `${cierre.causal_codigo}-${causalLabelCombinado[cierre.causal_codigo]}`
+        ? (cierre.causal_codigo === 'ROTURA' ? causalLabelCombinado[cierre.causal_codigo] : `${cierre.causal_codigo}-${causalLabelCombinado[cierre.causal_codigo]}`)
         : '';
       const badgeLabel = row.estado === 'Cancelada' ? 'Incumplida' : row.estado;
 
@@ -1124,7 +1132,10 @@ export default function AuditoriaClient() {
         const causalObs = cierre.causal_codigo && causalLabelCombinado[cierre.causal_codigo]
           ? textoCausalObservacion(String(cierre.causal_codigo))
           : '';
-        comentarioCompleto = `${fechaTexto} · ${badgeLabel}${causalObs ? ` (${causalObs})` : ''} · ${cierre.autorNombre || ''} / ${cierre.comentario}`;
+        const etiquetaEstado = area === 'RI' && (row.estado === 'Cancelada' || row.estado === 'Incumplida')
+          ? causalObs
+          : `${badgeLabel}${causalObs ? ` (${causalObs})` : ''}`;
+        comentarioCompleto = `${fechaTexto} · ${etiquetaEstado ? `${etiquetaEstado} · ` : ''}${cierre.autorNombre || ''} / ${cierre.comentario}`;
       }
 
       const fila: Record<string, string> = {
@@ -2188,6 +2199,14 @@ export default function AuditoriaClient() {
                   <div>
                     <p style={rpt.etiqueta}>Contrato</p>
                     <p style={{ ...rpt.valor, fontVariantNumeric: 'tabular-nums' }}>{reporteOrden.contrato}</p>
+                  </div>
+                  <div>
+                    <p style={rpt.etiqueta}>Solicitud</p>
+                    <p style={{ ...rpt.valor, fontVariantNumeric: 'tabular-nums' }}>{reporteOrden.solicitud || '—'}</p>
+                  </div>
+                  <div>
+                    <p style={rpt.etiqueta}>N.º de medidor</p>
+                    <p style={{ ...rpt.valor, fontVariantNumeric: 'tabular-nums', overflowWrap: 'anywhere' }}>{reporteOrden.numero_medidor || '—'}</p>
                   </div>
                   <div>
                     <p style={rpt.etiqueta}>Estado</p>

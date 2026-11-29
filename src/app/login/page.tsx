@@ -15,6 +15,7 @@ export default function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [aviso, setAviso] = useState<string | null>(null);
 
   // If already authenticated, redirect to dashboard
   useEffect(() => {
@@ -72,122 +73,129 @@ export default function LoginPage() {
 
   return (
     <div className="login-wrapper">
-      <div className="login-card">
-        {/* ── Icon ── */}
-        <div className="login-icon-wrap">
+      {/* ── Panel de marca ── */}
+      <aside className="login-brand">
+        <div className="login-ring login-ring-1" aria-hidden="true" />
+        <div className="login-ring login-ring-2" aria-hidden="true" />
+        <div className="login-ring login-ring-3" aria-hidden="true" />
+        <span />
+        <div className="login-brand-center">
           <div className="login-icon">
-            <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-              <polyline points="14 2 14 8 20 8" />
-              <line x1="16" y1="13" x2="8" y2="13" />
-              <line x1="16" y1="17" x2="8" y2="17" />
-              <polyline points="10 9 9 9 8 9" />
+            <svg aria-hidden="true" width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+              <path d="M14 3v5h5" />
+              <path d="M9 13h6M9 17h6" />
             </svg>
           </div>
+          <h1 className="login-title">HLGAS SAS</h1>
+          <p className="login-subtitle">Gestión de órdenes de campo</p>
         </div>
+        <p className="login-footer">© {new Date().getFullYear()} HLGAS — Todos los derechos reservados</p>
+      </aside>
 
-        {/* ── Brand ── */}
-        <h1 className="login-title">RC-699 Digital</h1>
-        <p className="login-subtitle">Panel Administrativo</p>
+      {/* ── Formulario ── */}
+      <main className="login-panel">
+        <div className="login-card">
+          <h2 className="login-section-title">Iniciar sesión</h2>
+          <p className="login-section-subtitle">Ingresa tus credenciales para continuar.</p>
 
-        <hr className="login-divider" />
+          {error && (
+            <div className="login-error" role="alert">
+              <svg className="login-error-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="10" />
+                <line x1="15" y1="9" x2="9" y2="15" />
+                <line x1="9" y1="9" x2="15" y2="15" />
+              </svg>
+              <span>{error}</span>
+            </div>
+          )}
+          {aviso && !error && (
+            <div className="login-aviso" role="status">
+              <span>{aviso}</span>
+            </div>
+          )}
 
-        {/* ── Section header ── */}
-        <h2 className="login-section-title">Iniciar Sesión</h2>
-        <p className="login-section-subtitle">Ingresa tus credenciales</p>
+          <form onSubmit={handleLogin} autoComplete="off">
+            <label htmlFor="login-email" className="login-label">Correo electrónico</label>
+            <div className="login-input-group">
+              <svg className="login-input-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect x="3" y="5" width="18" height="14" rx="2" />
+                <path d="M3 7l9 6 9-6" />
+              </svg>
+              <input
+                id="login-email"
+                className="login-input"
+                type="email"
+                placeholder="nombre@hlgas.com"
+                value={email}
+                onChange={(e) => { setEmail(e.target.value); setError(null); setAviso(null); }}
+                disabled={isLoading}
+                autoComplete="email"
+              />
+            </div>
 
-        {/* ── Error ── */}
-        {error && (
-          <div className="login-error">
-            <svg className="login-error-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <circle cx="12" cy="12" r="10" />
-              <line x1="15" y1="9" x2="9" y2="15" />
-              <line x1="9" y1="9" x2="15" y2="15" />
-            </svg>
-            <span>{error}</span>
-          </div>
-        )}
+            <label htmlFor="login-password" className="login-label">Contraseña</label>
+            <div className="login-input-group">
+              <svg className="login-input-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect x="4" y="11" width="16" height="10" rx="2" />
+                <path d="M8 11V8a4 4 0 0 1 8 0v3" />
+              </svg>
+              <input
+                id="login-password"
+                className="login-input"
+                type={showPassword ? 'text' : 'password'}
+                placeholder="Tu contraseña"
+                value={password}
+                onChange={(e) => { setPassword(e.target.value); setError(null); setAviso(null); }}
+                disabled={isLoading}
+                autoComplete="current-password"
+                style={{ paddingRight: 52 }}
+              />
+              <button
+                type="button"
+                className="login-toggle-password"
+                onClick={() => setShowPassword(!showPassword)}
+                aria-label={showPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'}
+              >
+                {showPassword ? (
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" width="20" height="20" aria-hidden="true">
+                    <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
+                    <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+                    <line x1="1" y1="1" x2="23" y2="23" />
+                    <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
+                  </svg>
+                ) : (
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" width="20" height="20" aria-hidden="true">
+                    <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z" />
+                    <circle cx="12" cy="12" r="3" />
+                  </svg>
+                )}
+              </button>
+            </div>
 
-        <form onSubmit={handleLogin} autoComplete="off">
-          {/* ── Email ── */}
-          <label htmlFor="login-email" className="login-label">Email</label>
-          <div className="login-input-group">
-            <svg className="login-input-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
-              <circle cx="12" cy="7" r="4" />
-            </svg>
-            <input
-              id="login-email"
-              className="login-input"
-              type="email"
-              placeholder="admin@empresa.com"
-              value={email}
-              onChange={(e) => { setEmail(e.target.value); setError(null); }}
-              disabled={isLoading}
-              autoComplete="email"
-            />
-          </div>
-
-          {/* ── Password ── */}
-          <label htmlFor="login-password" className="login-label">Contraseña</label>
-          <div className="login-input-group">
-            <svg className="login-input-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
-              <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-            </svg>
-            <input
-              id="login-password"
-              className="login-input"
-              type={showPassword ? 'text' : 'password'}
-              placeholder="••••••••"
-              value={password}
-              onChange={(e) => { setPassword(e.target.value); setError(null); }}
-              disabled={isLoading}
-              autoComplete="current-password"
-              style={{ paddingRight: 44 }}
-            />
-            <button
-              type="button"
-              className="login-toggle-password"
-              onClick={() => setShowPassword(!showPassword)}
-              tabIndex={-1}
-              aria-label={showPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'}
-            >
-              {showPassword ? (
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" width="20" height="20">
-                  <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
-                  <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
-                  <line x1="1" y1="1" x2="23" y2="23" />
-                  <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
-                </svg>
+            <button id="login-submit" type="submit" className="login-btn" disabled={isLoading}>
+              {isLoading ? (
+                <div className="login-spinner" />
               ) : (
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" width="20" height="20">
-                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
-                  <circle cx="12" cy="12" r="3" />
-                </svg>
+                <>
+                  <span>Ingresar</span>
+                  <svg className="login-btn-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M5 12h14M13 6l6 6-6 6" />
+                  </svg>
+                </>
               )}
             </button>
-          </div>
 
-          {/* ── Submit ── */}
-          <button
-            id="login-submit"
-            type="submit"
-            className="login-btn"
-            disabled={isLoading}
-          >
-            {isLoading ? (
-              <div className="login-spinner" />
-            ) : (
-              'Ingresar'
-            )}
-          </button>
-        </form>
-
-        <p className="login-footer">
-          © {new Date().getFullYear()} HLGAS — Todos los derechos reservados
-        </p>
-      </div>
+            <button
+              type="button"
+              className="login-forgot"
+              onClick={() => { setError(null); setAviso('Para restablecer tu contraseña, comunícate con el administrador del sistema.'); }}
+            >
+              ¿Olvidaste tu contraseña?
+            </button>
+          </form>
+        </div>
+      </main>
     </div>
   );
 }

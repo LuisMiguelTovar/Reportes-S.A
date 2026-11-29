@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 
 export const metadata: Metadata = {
-  title: "Iniciar Sesión — RC-699 Digital",
+  title: "Iniciar sesión — HLGAS SAS",
   description: "Accede al panel administrativo de HLGAS",
 };
 

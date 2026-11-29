@@ -291,7 +291,6 @@ export default function NotificationsBell() {
                         <div
                           role="button"
                           tabIndex={0}
-                          title="Doble clic o Enter para abrir la orden"
                           onDoubleClick={() => abrirAviso(p)}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter' && e.target === e.currentTarget) {
@@ -322,19 +321,19 @@ export default function NotificationsBell() {
                             </p>
                           </div>
                         </div>
-                        {/* Acciones: aparecen al pasar el mouse o al enfocar el aviso */}
-                        <div className="absolute right-3 top-2 hidden group-hover:flex group-focus-within:flex items-center gap-2 rounded-xl bg-white p-1 shadow-md border border-[#E3E9F4]">
+                        {/* Acciones: fila propia bajo los datos (alto reservado, no tapa nada); visible al pasar el mouse, al enfocar o en pantallas táctiles */}
+                        <div className="flex gap-2 pl-[38px] pr-[18px] pb-3 invisible group-hover:visible group-focus-within:visible [@media(hover:none)]:visible">
                           <button
                             type="button"
                             onClick={() => abrirAviso(p)}
-                            className="min-h-[44px] px-3.5 rounded-lg border border-[#CBD5E1] bg-white text-[13px] font-medium text-[#0F2A5C] hover:bg-slate-50"
+                            className="flex-1 min-h-[44px] rounded-lg border border-[#CBD5E1] bg-white text-[13px] font-medium text-[#0F2A5C] hover:bg-slate-50"
                           >
                             Abrir
                           </button>
                           <button
                             type="button"
                             onClick={() => registrarAviso(p)}
-                            className="min-h-[44px] px-3.5 rounded-lg bg-[#B45309] text-[13px] font-semibold text-white hover:bg-[#92400E]"
+                            className="flex-[1.6] min-h-[44px] rounded-lg bg-[#B45309] text-[13px] font-semibold text-white hover:bg-[#92400E]"
                           >
                             Marcar registrado
                           </button>
@@ -359,7 +358,6 @@ export default function NotificationsBell() {
                   <li
                     key={idx}
                     tabIndex={0}
-                    title="Doble clic o Enter para abrir la orden"
                     onDoubleClick={() => abrirCierre(notif)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') {
