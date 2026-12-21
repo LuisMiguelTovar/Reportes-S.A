@@ -2,8 +2,6 @@
 
 import React, { useState, useEffect } from 'react';
 import { supabase } from '@/lib/supabase';
-import UserProfile from '@/components/UserProfile';
-import NotificationsBell from '@/components/NotificationsBell';
 
 type Tecnico = {
   id_usuario: string;
@@ -115,13 +113,12 @@ export default function NotificacionesAdminClient() {
           <p className="text-sm text-slate-500 mt-1">Cierre de nómina y mensajes a los técnicos</p>
         </div>
         <div className="flex items-center gap-4">
-          <NotificationsBell />
-          <UserProfile />
         </div>
       </div>
 
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
       {/* ── Cierre de nómina ── */}
-      <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6 max-w-xl">
+      <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6">
         <h2 className="text-base font-bold text-slate-800 mb-1">Cierre de nómina</h2>
         <p className="text-sm text-gray-500 mb-4">
           Esta fecha se muestra en el encabezado de la aplicación de todos los técnicos.
@@ -151,7 +148,7 @@ export default function NotificacionesAdminClient() {
       </div>
 
       {/* ── Enviar notificación a todos ── */}
-      <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6 max-w-xl">
+      <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6">
         <h2 className="text-base font-bold text-slate-800 mb-1">Enviar notificación a todos los técnicos</h2>
         <p className="text-sm text-gray-500 mb-4">
           Se enviará a los {tecnicos.length} técnicos registrados actualmente. Aparecerá en la campana de notificaciones de su app.
@@ -183,6 +180,7 @@ export default function NotificacionesAdminClient() {
             <p className="text-sm text-green-600 font-medium">✓ Notificación enviada correctamente.</p>
           )}
         </div>
+      </div>
       </div>
     </div>
   );

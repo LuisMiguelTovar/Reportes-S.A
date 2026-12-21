@@ -2,8 +2,6 @@
 
 import { useState, useEffect, useCallback } from 'react';
 import dynamic from 'next/dynamic';
-import UserProfile from '@/components/UserProfile';
-import NotificationsBell from '@/components/NotificationsBell';
 import { supabase } from '@/lib/supabase';
 import type { PuntoTrayectoria } from '@/components/MapRecorridos';
 
@@ -12,7 +10,7 @@ const MapRecorridos = dynamic(() => import('@/components/MapRecorridos'), {
   ssr: false,
   loading: () => (
     <div className="flex items-center justify-center bg-slate-100 rounded-2xl animate-pulse"
-         style={{ height: 'calc(100vh - 140px)' }}>
+         style={{ height: 'calc(var(--alto-pantalla) - 290px)', minHeight: 420 }}>
       <div className="flex flex-col items-center gap-3 text-slate-400">
         <svg className="w-10 h-10 animate-spin" fill="none" viewBox="0 0 24 24">
           <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
@@ -208,8 +206,6 @@ export default function TrazabilidadPage() {
           </p>
         </div>
         <div className="flex items-center gap-4">
-          <NotificationsBell />
-          <UserProfile />
         </div>
       </div>
 
@@ -271,7 +267,7 @@ export default function TrazabilidadPage() {
         {/* Bitácora */}
         <div className="col-span-12 xl:col-span-4">
           <div className="bg-white rounded-2xl shadow-xl border border-gray-100 p-6 overflow-y-auto"
-               style={{ height: 'calc(100vh - 140px)' }}>
+               style={{ height: 'calc(var(--alto-pantalla) - 290px)', minHeight: 420 }}>
             <div className="flex items-center gap-2 mb-6">
               <div className="w-8 h-8 rounded-lg flex items-center justify-center"
                    style={{ backgroundColor: '#1A3A6B' }}>

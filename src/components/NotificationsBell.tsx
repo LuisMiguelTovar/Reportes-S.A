@@ -255,7 +255,7 @@ export default function NotificationsBell() {
               className={`min-h-[44px] inline-flex items-center gap-2 px-2 -mb-px border-b-2 text-[13px] whitespace-nowrap ${pestana === 'pendientes' ? 'border-[#0F2A5C] text-[#0F2A5C] font-semibold' : 'border-transparent text-slate-600 font-medium hover:text-[#0F2A5C]'}`}
             >
               Por registrar
-              <span className={`min-w-[20px] h-5 px-1.5 rounded-full text-[12px] font-semibold inline-flex items-center justify-center tabular-nums ${pestana === 'pendientes' && pendientes.length > 0 ? 'bg-[#B45309] text-white' : 'bg-[#E3E9F4] text-[#0F2A5C]'}`}>{topeContador(pendientes.length)}</span>
+              <span className={`min-w-[20px] h-5 px-1.5 rounded-full text-[12px] font-semibold inline-flex items-center justify-center tabular-nums ${pestana === 'pendientes' && pendientes.length > 0 ? 'bg-[#FDE9CC] text-[#7C2D12]' : 'bg-[#E3E9F4] text-[#0F2A5C]'}`}>{topeContador(pendientes.length)}</span>
             </button>
             <button
               type="button"
@@ -300,7 +300,7 @@ export default function NotificationsBell() {
                           }}
                           className="flex gap-3 px-[18px] py-3 cursor-pointer select-none hover:bg-[#F7F9FC] focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-600"
                         >
-                          <span aria-hidden="true" className="mt-[7px] w-2 h-2 rounded-full shrink-0" style={{ background: p.visto ? 'transparent' : '#B45309' }} />
+                          <span aria-hidden="true" className="mt-[7px] w-2 h-2 rounded-full shrink-0" style={{ background: p.visto ? 'transparent' : '#D97706' }} />
                           <div className="min-w-0 flex-1">
                             <div className="flex items-baseline gap-2 min-w-0">
                               <span className={`shrink-0 text-[14px] tabular-nums ${p.visto ? 'font-medium text-slate-700' : 'font-semibold text-[#0F2A5C]'}`}>Orden {p.orden_trabajo}</span>
@@ -333,7 +333,7 @@ export default function NotificationsBell() {
                           <button
                             type="button"
                             onClick={() => registrarAviso(p)}
-                            className="flex-[1.6] min-h-[44px] rounded-lg bg-[#B45309] text-[13px] font-semibold text-white hover:bg-[#92400E]"
+                            className="flex-[1.6] min-h-[44px] rounded-lg bg-[#0F2A5C] text-[13px] font-semibold text-white hover:bg-[#0B1F45]"
                           >
                             Marcar registrado
                           </button>

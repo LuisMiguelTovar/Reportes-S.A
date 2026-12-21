@@ -2,11 +2,16 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { supabase } from '@/lib/supabase';
-import UserProfile from '@/components/UserProfile';
-import NotificationsBell from '@/components/NotificationsBell';
 import { toast } from 'react-hot-toast';
 import { useArea } from '@/components/AreaProvider';
 import { useRouter } from 'next/navigation';
+import dynamic from 'next/dynamic';
+import { coordenadasDe } from '@/components/MapaLocalidades';
+
+const MapaLocalidades = dynamic(() => import('@/components/MapaLocalidades'), {
+  ssr: false,
+  loading: () => <div className="absolute inset-0 bg-slate-50 animate-pulse" />,
+});
 
 // ───────────────────────── Reglas ajustables ─────────────────────────
 // Cambia estos valores para afinar cómo se clasifican las cosas, sin tocar el resto.
@@ -33,6 +38,7 @@ type OrdenActiva = {
   descripcion_del_trabajo?: string | null;
   id_tecnico_asignado?: string | null;
   contrato?: string | null;
+  direccion?: string | null;
   fecha_asignacion_ot?: string | null;
   plan_comercial?: string | null;
 };
@@ -598,107 +604,6 @@ export default function DashboardClient({
     return { top, resto, otros };
   }, [activasN]);
 
-  // Antigüedad
-  // — SA: 0–1 día / 2 días / 3 días o más
-  // — RI: 1–3 días (verde) / 4–6 días (naranja) / 7 días o más (rojo)
-  const antiguedad = useMemo(() => {
-    if (area === 'RI') {
-      return [
-        { key: 'verde',   label: '0–3 días',      color: '#15803D', track: '#DCFCE7', total: activasN.filter((o) => o.dias <= 3).length },
-        { key: 'naranja', label: '4–6 días',       color: '#D97706', track: '#FEF3C7', total: activasN.filter((o) => o.dias >= 4 && o.dias <= 6).length },
-        { key: 'rojo',    label: '7 días o más',   color: '#DC2626', track: '#FEE2E2', total: activasN.filter((o) => o.dias >= 7).length },
-      ];
-    }
-    return [
-      { key: 'reciente', label: '0–1 día', color: '#15803D', track: '#DCFCE7', total: activasN.filter((o) => o.dias <= 1).length },
-      {
-        key: 'media',
-        label: `${DIAS_VENCIDA - 1} días`,
-        color: '#D97706',
-        track: '#FEF3C7',
-        total: activasN.filter((o) => o.dias === DIAS_VENCIDA - 1).length,
-      },
-      {
-        key: 'vencida',
-        label: `${DIAS_VENCIDA} días o más`,
-        color: '#DC2626',
-        track: '#FEE2E2',
-        total: activasN.filter((o) => o.dias >= DIAS_VENCIDA).length,
-      },
-    ];
-  }, [activasN, area]);
-  const maxAntiguedad = Math.max(...antiguedad.map((a) => a.total), 1);
-
-  // Flujo del día
-  const horaAhoraTexto = horaMinuto(ahora);
-  const horaActual = horaColombia(ahora.toISOString());
-  const franjas = useMemo(() => {
-    const idxActual = bucketHora(horaActual);
-    const base = Array.from({ length: idxActual + 1 }, (_, i) => ({ inicio: 6 + i * 2, creadas: 0, cerradas: 0 }));
-    cerradasHoy.forEach((o) => {
-      if (!o.fecha_cierre) return;
-      base[Math.min(bucketHora(horaColombia(o.fecha_cierre)), idxActual)].cerradas += 1;
-    });
-    creadasHoy?.forEach((o) => {
-      if (!o.creado_en) return;
-      base[Math.min(bucketHora(horaColombia(o.creado_en)), idxActual)].creadas += 1;
-    });
-    return base.map((f, i) => ({
-      ...f,
-      etiqueta: i === idxActual ? `${pad(f.inicio)}–${horaAhoraTexto}` : `${pad(f.inicio)}–${pad(f.inicio + 2)} h`,
-    }));
-  }, [cerradasHoy, creadasHoy, horaActual, horaAhoraTexto]);
-  const maxFranja = Math.max(...franjas.flatMap((f) => [f.creadas, f.cerradas]), 1);
-  const altoBarra = (v: number) => (v === 0 ? 2 : Math.max(4, Math.round((v / maxFranja) * 72)));
-
-  const creadas = creadasHoy?.length ?? 0;
-  const backlogNeto = creadas - cerradas;
-  const estadoFlujo: { tono: Tono; texto: string } | null = (() => {
-    if (creadasHoy === null) return null;
-    if (horaActual < HORA_MIN_EVALUACION_FLUJO) return { tono: 'slate', texto: 'EN CURSO' };
-    if (creadas === 0) return { tono: 'green', texto: 'OPERACIÓN AL DÍA' };
-    const ratio = cerradas / creadas;
-    if (ratio >= 1) return { tono: 'green', texto: 'OPERACIÓN AL DÍA' };
-    if (ratio >= UMBRAL_FLUJO_ATRASADA) return { tono: 'amber', texto: 'EN CURSO' };
-    return { tono: 'red', texto: 'OPERACIÓN ATRASADA' };
-  })();
-
-  // Mapa de calor: localidad × tipo de trabajo (intensidad relativa a la celda mayor)
-  const heat = useMemo(() => {
-    const filas = localidadesConOrdenes.map((l) => ({
-      nombre: l.nombre,
-      total: l.total,
-      celdas: categoriasVisibles.map(
-        (c) => activasN.filter((o) => o.localidadN === l.nombre && o.categoria === c.key).length
-      ),
-    }));
-    const maxCelda = Math.max(...filas.flatMap((f) => f.celdas), 1);
-    return { filas, maxCelda };
-  }, [localidadesConOrdenes, categoriasVisibles, activasN]);
-
-  const nivelCelda = (v: number): 'cero' | 'normal' | 'atencion' | 'critico' => {
-    if (v === 0) return 'cero';
-    const r = v / heat.maxCelda;
-    if (r >= 0.66 && v >= HEAT_CRITICO_MIN) return 'critico';
-    if (r >= 0.33 && v >= HEAT_ATENCION_MIN) return 'atencion';
-    return 'normal';
-  };
-  const ESTILO_CELDA = {
-    cero: { background: '#F8FAFC', color: '#94A3B8' },
-    normal: { background: '#E7F5EE', color: '#166534' },
-    atencion: { background: '#F6DC9A', color: '#854D0E' },
-    critico: { background: '#DC4545', color: '#FFFFFF' },
-  };
-
-  const idxEmergencia = categoriasVisibles.findIndex((c) => c.key === 'emergencia');
-  const topEmergencias =
-    idxEmergencia >= 0
-      ? heat.filas.reduce<{ nombre: string; n: number } | null>((best, f) => {
-          const n = f.celdas[idxEmergencia];
-          return n > 0 && (!best || n > best.n) ? { nombre: f.nombre, n } : best;
-        }, null)
-      : null;
-
   // ───────────────── Acciones ─────────────────
 
   const guardarCapacidad = async () => {
@@ -725,68 +630,99 @@ export default function DashboardClient({
   const filaTecnico = (t: (typeof cargaTecnicos)[number]) => {
     const estilo = ESTILO_ESTADO[t.estado];
     return (
-      <div key={t.id} className="grid grid-cols-[170px_1fr_70px_115px] gap-x-4 items-center">
+      <div key={t.id} className="grid grid-cols-[170px_1fr_64px] gap-x-5 items-center">
         <div className="min-w-0 leading-tight">
-          <p className="text-sm font-semibold text-slate-900 truncate" title={t.nombre}>
+          <p className="text-sm font-medium text-slate-800 truncate" title={t.nombre}>
             {t.nombre}
           </p>
-          <p className="text-xs text-slate-400 truncate">
+          <p className="text-xs text-slate-400 truncate mt-0.5">
             {t.pendientes} pend. · {t.programadas} prog.
           </p>
         </div>
-        <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
+        <div className="h-[3px] rounded-full bg-slate-100 overflow-hidden" title={estilo.texto}>
           <div
             className="h-full rounded-full transition-all duration-500"
             style={{ width: `${Math.min(t.ratio, 1) * 100}%`, background: estilo.barra }}
           />
         </div>
-        <span className="text-sm font-semibold text-slate-900 text-right tabular-nums">
-          {t.total} / {capacidad}
-        </span>
-        <span className="justify-self-end">
-          <Pill tono={estilo.tono}>
-            <span className="w-1.5 h-1.5 rounded-full" style={{ background: estilo.barra }} />
-            {estilo.texto}
-          </Pill>
+        <span className="text-sm text-right tabular-nums text-slate-900 font-semibold">
+          {t.total}
+          <span className="font-normal text-slate-400"> / {capacidad}</span>
         </span>
       </div>
     );
   };
 
+  // ───────────────── Mapa de localidades ─────────────────
+  const puntosMapa = porLocalidad
+    .filter((l) => l.nombre !== OTRAS_LOCALIDADES && l.total > 0)
+    .map((l) => ({ nombre: l.nombre, total: l.total, porcentaje: total > 0 ? (l.total / total) * 100 : 0 }));
+  const datosBarrios = (() => {
+    const m = new Map<string, { nombre: string; localidad: string; total: number; direcciones: string[] }>();
+    activasN.forEach((o) => {
+      if (o.barrioN === 'SIN BARRIO' || o.localidadN === OTRAS_LOCALIDADES) return;
+      const k = `${o.barrioN}|${o.localidadN}`;
+      const x = m.get(k) ?? { nombre: o.barrioN, localidad: o.localidadN, total: 0, direcciones: [] };
+      x.total += 1;
+      if (o.direccion) x.direcciones.push(o.direccion);
+      m.set(k, x);
+    });
+    return Array.from(m.values());
+  })();
+  const localidadesSinMapa = puntosMapa.filter((p) => !coordenadasDe(p.nombre));
+  const rankingLocalidades = porLocalidad.filter((l) => l.total > 0);
+
+  const kpis: { label: string; valor: number; nota: string; acento?: string }[] = [
+    { label: 'Activas', valor: total, nota: `${asignadas} asignadas` },
+    {
+      label: `Pendientes ${DIAS_VENCIDA}+ días`,
+      valor: vencidas,
+      nota: `${pct(pctVencidas)} del total`,
+      acento: vencidas > 0 ? '#DC2626' : undefined,
+    },
+    { label: 'Cerradas hoy', valor: cerradas, nota: `${efectivas} efectivas · ${incumplidas} incumplidas` },
+    {
+      label: 'Sin técnico',
+      valor: sinTecnico,
+      nota:
+        sinTecnico === 0
+          ? 'Todas asignadas'
+          : sinTecnicoEmergencias > 0
+            ? `${sinTecnicoEmergencias} ${sinTecnicoEmergencias === 1 ? 'emergencia' : 'emergencias'}`
+            : 'Sin emergencias',
+      acento: sinTecnicoEmergencias > 0 ? '#D97706' : undefined,
+    },
+  ];
+
+  const tituloSeccion = 'text-[11px] font-semibold uppercase tracking-[0.12em] text-slate-400';
+
   // ───────────────── Render ─────────────────
 
   return (
-    <div className="space-y-6">
-      {/* Franja superior */}
-      <div className="flex items-center justify-between gap-4">
-        <div className="flex items-center gap-3 text-sm text-slate-500">
-          <span>
-            {ciudades} {ciudades === 1 ? 'ciudad' : 'ciudades'} · {tecnicosActivos}{' '}
+    <div className="space-y-8 max-w-[1500px] mx-auto">
+      {/* Encabezado */}
+      <header className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-[28px] font-semibold text-slate-900 tracking-tight leading-none">Resumen operativo</h1>
+          <p className="text-sm text-slate-400 mt-2">
+            {textoFechaHoy(ahora)} · {ciudades} {ciudades === 1 ? 'localidad' : 'localidades'} · {tecnicosActivos}{' '}
             {tecnicosActivos === 1 ? 'técnico activo' : 'técnicos activos'}
+          </p>
+        </div>
+        <div className="flex items-center gap-4 text-xs text-slate-400">
+          <span>
+            Actualizado {horaMinuto(horaActualizacion)}
+            {lastUploadDate ? ` · Carga: ${lastUploadDate}` : ''}
           </span>
-          <span
-            className={`inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold ${
-              realtimeActivo ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'
-            }`}
-          >
-            <span className={`w-1.5 h-1.5 rounded-full ${realtimeActivo ? 'bg-emerald-500' : 'bg-amber-500'}`} />
-            {realtimeActivo ? 'Datos en tiempo real' : 'Reconectando…'}
+          <span className="inline-flex items-center gap-2 text-slate-500">
+            <span className="relative flex w-2 h-2">
+              {realtimeActivo && <span className="absolute inset-0 rounded-full bg-emerald-400 opacity-60 animate-ping" />}
+              <span className={`relative w-2 h-2 rounded-full ${realtimeActivo ? 'bg-emerald-500' : 'bg-amber-500'}`} />
+            </span>
+            {realtimeActivo ? 'En vivo' : 'Reconectando…'}
           </span>
         </div>
-        <div className="flex items-center gap-3">
-          <NotificationsBell />
-          <UserProfile />
-        </div>
-      </div>
-
-      {/* Título */}
-      <div>
-        <h1 className="text-3xl font-bold text-slate-900 tracking-tight">Resumen operativo</h1>
-        <p className="text-sm text-slate-500 mt-1">
-          {textoFechaHoy(ahora)} · Última actualización {horaMinuto(horaActualizacion)}
-          {lastUploadDate ? ` · Última carga de archivo: ${lastUploadDate}` : ''}
-        </p>
-      </div>
+      </header>
 
       {hayError ? (
         <div className="bg-red-50 text-red-700 p-3.5 rounded-xl border border-red-200 text-sm">
@@ -794,512 +730,228 @@ export default function DashboardClient({
         </div>
       ) : null}
 
-      {/* KPIs */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-5">
-        <KpiCard
-          label="Órdenes activas"
-          valor={total}
-          nota={`${asignadas} asignadas · ${sinTecnico} sin técnico`}
-          notaTono="blue"
-          icon={ICONS.clipboard}
-          iconBg="bg-blue-50"
-          iconColor="text-blue-600"
-        />
-        <KpiCard
-          label={`Pendientes ${DIAS_VENCIDA}+ días`}
-          valor={vencidas}
-          nota={`${pct(pctVencidas)} del trabajo activo`}
-          notaTono="red"
-          icon={ICONS.clock}
-          iconBg="bg-rose-50"
-          iconColor="text-rose-600"
-        />
-        <KpiCard
-          label="Cerradas hoy"
-          valor={cerradas}
-          nota={`${efectivas} efectivas · ${incumplidas} incumplidas`}
-          notaTono="green"
-          icon={ICONS.check}
-          iconBg="bg-emerald-50"
-          iconColor="text-emerald-600"
-        />
-        <KpiCard
-          label="Sin técnico asignado"
-          valor={sinTecnico}
-          nota={
-            sinTecnico === 0
-              ? 'Todas asignadas'
-              : sinTecnicoEmergencias > 0
-                ? `${sinTecnicoEmergencias} ${sinTecnicoEmergencias === 1 ? 'es emergencia' : 'son emergencias'}`
-                : 'Ninguna es emergencia'
-          }
-          notaTono={sinTecnicoEmergencias > 0 ? 'amber' : 'slate'}
-          icon={ICONS.userX}
-          iconBg="bg-amber-50"
-          iconColor="text-amber-600"
-        />
-      </div>
-
-      {/* Fila 1: dos columnas que se apilan solas (sin hueco) */}
-      <div className="grid grid-cols-1 xl:grid-cols-[1.6fr_1fr] gap-5 items-start">
-        {/* Columna izquierda: Carga por técnico + Distribución por tipo de trabajo */}
-        <div className="space-y-5">
-        <Panel
-          titulo="Carga por técnico"
-          subtitulo={
-            editandoCapacidad ? (
-              <span className="inline-flex items-center gap-2">
-                Capacidad operativa por técnico:
-                <input
-                  type="number"
-                  min={1}
-                  max={200}
-                  value={capacidadInput}
-                  onChange={(e) => setCapacidadInput(e.target.value)}
-                  className="w-16 h-7 px-2 border border-slate-300 rounded-md text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                />
-                <button
-                  onClick={guardarCapacidad}
-                  disabled={guardandoCapacidad}
-                  className="px-2.5 h-7 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold disabled:opacity-50"
-                >
-                  {guardandoCapacidad ? 'Guardando…' : 'Guardar'}
-                </button>
-                <button
-                  onClick={() => {
-                    setEditandoCapacidad(false);
-                    setCapacidadInput(String(capacidad));
-                  }}
-                  className="px-2 h-7 text-xs text-slate-500 hover:text-slate-700"
-                >
-                  Cancelar
-                </button>
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1.5">
-                Órdenes asignadas frente a capacidad operativa de{' '}
-                <strong className="text-slate-700">{capacidad}</strong>
-                <button
-                  onClick={() => setEditandoCapacidad(true)}
-                  title="Cambiar capacidad"
-                  className="text-slate-400 hover:text-blue-600"
-                >
-                  <Svg d={ICONS.pencil} className="w-3.5 h-3.5" />
-                </button>
-              </span>
-            )
-          }
-          badge={
-            sobreCapacidad > 0 ? (
-              <Pill tono="red">
-                {sobreCapacidad} {sobreCapacidad === 1 ? 'técnico sobre capacidad' : 'técnicos sobre capacidad'}
-              </Pill>
-            ) : (
-              <Pill tono="green">Sin sobrecarga</Pill>
-            )
-          }
-        >
-          <div className="flex items-center gap-4 text-xs text-slate-500 mb-4">
-            {(['sobrecarga', 'equilibrado', 'bajo'] as const).map((k) => (
-              <span key={k} className="inline-flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full" style={{ background: ESTILO_ESTADO[k].barra }} />
-                {ESTILO_ESTADO[k].texto}
-              </span>
-            ))}
+      {/* Cifras clave */}
+      <section className="grid grid-cols-2 xl:grid-cols-4 bg-white rounded-3xl border border-slate-200/70 divide-x divide-slate-100">
+        {kpis.map((k) => (
+          <div key={k.label} className="px-7 py-6">
+            <p className={tituloSeccion}>{k.label}</p>
+            <p
+              className="mt-3 text-[44px] font-semibold tracking-tight leading-none tabular-nums"
+              style={{ color: k.acento ?? '#0F172A' }}
+            >
+              {k.valor}
+            </p>
+            <p className="mt-2.5 text-xs text-slate-400">{k.nota}</p>
           </div>
-          {cargaTecnicos.length === 0 ? (
-            <p className="text-sm text-slate-400">No hay técnicos registrados.</p>
-          ) : (
-            <>
-              {tecnicosConCarga.length === 0 ? (
-                <p className="text-sm text-slate-400">Ningún técnico tiene órdenes asignadas en este momento.</p>
-              ) : (
-                <div className="space-y-3.5">{tecnicosConCarga.map((t) => filaTecnico(t))}</div>
-              )}
-              {verTodosTecnicos && tecnicosSinCarga.length > 0 && (
-                <div className="mt-3.5 pt-3.5 border-t border-slate-100 max-h-[280px] overflow-y-auto pr-1 space-y-3.5">
-                  {tecnicosSinCarga.map((t) => filaTecnico(t))}
-                </div>
-              )}
-              {tecnicosSinCarga.length > 0 && (
-                <button
-                  onClick={() => setVerTodosTecnicos((v) => !v)}
-                  className="mt-4 w-full py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-600 hover:bg-slate-50 transition-colors"
-                >
-                  {verTodosTecnicos
-                    ? 'Ver menos'
-                    : `Ver más técnicos (${tecnicosSinCarga.length} sin órdenes)`}
-                </button>
-              )}
-            </>
-          )}
-        </Panel>
+        ))}
+      </section>
 
-        <Panel
-          titulo="Distribución por tipo de trabajo"
-          subtitulo={`Composición de las ${total} órdenes activas`}
-          badge={
-            area !== 'RI' && pctPrioritarias > 0 ? <Pill tono="red">{pct(pctPrioritarias)} requiere atención prioritaria</Pill> : undefined
-          }
-        >
-          <div className="space-y-3.5">
-            {area === 'RI' ? (
-              porPlanRI.length === 0 ? (
-                <p className="text-sm text-slate-400">No hay órdenes activas.</p>
+      {/* Mapa de concentración por localidad */}
+      <section className="bg-white rounded-3xl border border-slate-200/70 overflow-hidden">
+        <div className="grid grid-cols-1 xl:grid-cols-[1fr_340px]">
+          <div className="relative min-h-[520px]">
+            {puntosMapa.length === 0 ? (
+              <div className="absolute inset-0 flex items-center justify-center text-sm text-slate-400 bg-slate-50">
+                No hay órdenes activas para mostrar en el mapa.
+              </div>
+            ) : (
+              <MapaLocalidades puntos={puntosMapa} barrios={datosBarrios} alto={520} />
+            )}
+            <div className="absolute left-5 top-4 z-[500] pointer-events-none">
+              <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-slate-500 bg-white/85 backdrop-blur px-3 py-1.5 rounded-full border border-slate-200/70">
+                Concentración de trabajo · acerca el mapa para ver barrios
+              </p>
+            </div>
+          </div>
+
+          <aside className="p-7 border-t xl:border-t-0 xl:border-l border-slate-100 flex flex-col">
+            <p className={tituloSeccion}>Ranking</p>
+            <p className="text-sm text-slate-500 mt-1">{total} órdenes activas</p>
+            <ol className="mt-6 space-y-5 flex-1 overflow-y-auto pr-1" style={{ maxHeight: 400 }}>
+              {rankingLocalidades.length === 0 ? (
+                <li className="text-sm text-slate-400">Sin órdenes activas.</li>
               ) : (
-                porPlanRI.map((p) => (
-                  <div key={p.clave} className="grid grid-cols-[1fr_auto_40px_50px] gap-x-4 items-center">
-                    <span className="inline-flex items-center gap-2 text-sm text-slate-700 min-w-0">
-                      <span className="w-2 h-2 rounded-full shrink-0" style={{ background: p.color }} />
-                      <span className="truncate" title={p.nombre}>{p.nombre}</span>
-                    </span>
-                    <div className="h-2 rounded-full bg-slate-100 overflow-hidden w-24">
+                rankingLocalidades.map((l, i) => (
+                  <li key={l.nombre}>
+                    <div className="flex items-baseline justify-between gap-3">
+                      <span className="flex items-baseline gap-2.5 min-w-0">
+                        <span className="text-xs text-slate-300 tabular-nums w-4">{i + 1}</span>
+                        <span className="text-sm font-medium text-slate-800 truncate" title={nombreBonito(l.nombre)}>
+                          {nombreBonito(l.nombre)}
+                        </span>
+                      </span>
+                      <span className="text-sm tabular-nums text-slate-900 font-semibold">
+                        {l.total}
+                        <span className="ml-2 text-xs font-normal text-slate-400">
+                          {pct(total > 0 ? (l.total / total) * 100 : 0)}
+                        </span>
+                      </span>
+                    </div>
+                    <div className="mt-2 ml-[26px] h-[3px] rounded-full bg-slate-100 overflow-hidden">
                       <div
-                        className="h-full rounded-full transition-all duration-500"
-                        style={{ width: `${(p.total / maxCategoria) * 100}%`, background: p.color }}
+                        className="h-full rounded-full bg-blue-600 transition-all duration-500"
+                        style={{ width: `${(l.total / maxLocalidad) * 100}%`, opacity: i === 0 ? 1 : 0.55 }}
                       />
                     </div>
-                    <span className="text-sm font-bold text-slate-900 text-right">{p.total}</span>
-                    <span className="text-xs text-slate-400 text-right">{pct(total > 0 ? (p.total / total) * 100 : 0)}</span>
-                  </div>
+                  </li>
                 ))
-              )
+              )}
+            </ol>
+            {localidadesSinMapa.length > 0 && (
+              <p className="mt-5 text-xs text-slate-400">
+                Sin ubicación en el mapa: {localidadesSinMapa.map((l) => nombreBonito(l.nombre)).join(', ')}.
+              </p>
+            )}
+          </aside>
+        </div>
+      </section>
+
+      {/* Carga por técnico + Tipo de trabajo + Barrios */}
+      <div className="grid grid-cols-1 xl:grid-cols-[1.4fr_1fr] gap-8 items-start">
+        <section className="bg-white rounded-3xl border border-slate-200/70 p-7">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <p className={tituloSeccion}>Carga por técnico</p>
+            </div>
+            <span className={`text-xs ${sobreCapacidad > 0 ? 'text-rose-600 font-medium' : 'text-slate-400'}`}>
+              {sobreCapacidad > 0
+                ? `${sobreCapacidad} ${sobreCapacidad === 1 ? 'técnico sobre capacidad' : 'técnicos sobre capacidad'}`
+                : 'Sin sobrecarga'}
+            </span>
+          </div>
+
+          <div className="mt-7">
+            {cargaTecnicos.length === 0 ? (
+              <p className="text-sm text-slate-400">No hay técnicos registrados.</p>
             ) : (
-              categoriasVisibles.length === 0 ? (
+              <>
+                {tecnicosConCarga.length === 0 ? (
+                  <p className="text-sm text-slate-400">Ningún técnico tiene órdenes asignadas en este momento.</p>
+                ) : (
+                  <div className="space-y-4">{tecnicosConCarga.map((t) => filaTecnico(t))}</div>
+                )}
+                {verTodosTecnicos && tecnicosSinCarga.length > 0 && (
+                  <div className="mt-4 pt-4 border-t border-slate-100 max-h-[280px] overflow-y-auto pr-1 space-y-4">
+                    {tecnicosSinCarga.map((t) => filaTecnico(t))}
+                  </div>
+                )}
+                {tecnicosSinCarga.length > 0 && (
+                  <button
+                    onClick={() => setVerTodosTecnicos((v) => !v)}
+                    className="mt-5 text-sm font-medium text-slate-500 hover:text-blue-600 transition-colors"
+                  >
+                    {verTodosTecnicos ? 'Ver menos' : `Ver ${tecnicosSinCarga.length} técnicos sin órdenes`}
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </section>
+
+        <div className="space-y-8">
+          <section className="bg-white rounded-3xl border border-slate-200/70 p-7">
+            <p className={tituloSeccion}>{area === 'RI' ? 'Plan comercial' : 'Tipo de trabajo'}</p>
+            <div className="mt-6 space-y-4">
+              {area === 'RI' ? (
+                porPlanRI.length === 0 ? (
+                  <p className="text-sm text-slate-400">No hay órdenes activas.</p>
+                ) : (
+                  porPlanRI.map((p) => (
+                    <div key={p.clave}>
+                      <div className="flex items-center justify-between gap-3 text-sm">
+                        <span className="inline-flex items-center gap-2 min-w-0 text-slate-700">
+                          <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: p.color }} />
+                          <span className="truncate" title={p.nombre}>{p.nombre}</span>
+                        </span>
+                        <span className="tabular-nums font-semibold text-slate-900">{p.total}</span>
+                      </div>
+                      <div className="mt-1.5 h-[3px] rounded-full bg-slate-100 overflow-hidden">
+                        <div className="h-full rounded-full" style={{ width: `${(p.total / maxCategoria) * 100}%`, background: p.color }} />
+                      </div>
+                    </div>
+                  ))
+                )
+              ) : categoriasVisibles.length === 0 ? (
                 <p className="text-sm text-slate-400">No hay órdenes activas.</p>
               ) : (
                 categoriasVisibles.map((c) => {
                   const n = porCategoria[c.key];
                   return (
-                    <div key={c.key} className="grid grid-cols-[170px_1fr_40px_50px] gap-x-4 items-center">
-                      <span className="inline-flex items-center gap-2 text-sm text-slate-700">
-                        <span className="w-2 h-2 rounded-full shrink-0" style={{ background: c.color }} />
-                        {c.label}
-                      </span>
-                      <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
-                        <div
-                          className="h-full rounded-full transition-all duration-500"
-                          style={{ width: `${(n / maxCategoria) * 100}%`, background: c.color }}
-                        />
+                    <div key={c.key}>
+                      <div className="flex items-center justify-between gap-3 text-sm">
+                        <span className="inline-flex items-center gap-2 text-slate-700">
+                          <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: c.color }} />
+                          {c.label}
+                        </span>
+                        <span className="tabular-nums font-semibold text-slate-900">
+                          {n}
+                          <span className="ml-2 text-xs font-normal text-slate-400">{pct(total > 0 ? (n / total) * 100 : 0)}</span>
+                        </span>
                       </div>
-                      <span className="text-sm font-bold text-slate-900 text-right">{n}</span>
-                      <span className="text-xs text-slate-400 text-right">{pct(total > 0 ? (n / total) * 100 : 0)}</span>
+                      <div className="mt-1.5 h-[3px] rounded-full bg-slate-100 overflow-hidden">
+                        <div className="h-full rounded-full transition-all duration-500" style={{ width: `${(n / maxCategoria) * 100}%`, background: c.color }} />
+                      </div>
                     </div>
                   );
                 })
-              )
-            )}
-          </div>
-          {area === 'RI' ? (
-            <p className="mt-4 text-xs text-slate-400">Agrupado por plan comercial.</p>
-          ) : porCategoria.otros > 0 ? (
-            <p className="mt-4 text-xs text-slate-400">
-              &quot;Otros&quot; agrupa trabajos cuyo nombre no coincide con las categorías anteriores.
-            </p>
-          ) : null}
-        </Panel>
-        </div>
-
-        {/* Columna derecha: Órdenes por localidad + Distribución por barrio + Antigüedad */}
-        <div className="space-y-5">
-          <Panel titulo="Órdenes por localidad" subtitulo={`${total} órdenes activas · de mayor a menor`}>
-            <div className="space-y-4">
-              {porLocalidad.length === 0 ? (
-                <p className="text-sm text-slate-400">No hay órdenes activas.</p>
-              ) : (
-                porLocalidad.map((l) => (
-                  <div key={l.nombre}>
-                    <div className="flex items-center justify-between text-sm">
-                      <span className={`font-medium ${l.total === 0 ? 'text-slate-400' : 'text-slate-800'}`}>{l.nombre}</span>
-                      <span className={`font-semibold ${l.total === 0 ? 'text-slate-400' : 'text-slate-900'}`}>{l.total}</span>
-                    </div>
-                    <div className="mt-1.5 h-1.5 rounded-full bg-slate-100 overflow-hidden">
-                      <div
-                        className="h-full rounded-full bg-blue-600 transition-all duration-500"
-                        style={{ width: `${(l.total / maxLocalidad) * 100}%` }}
-                      />
-                    </div>
-                  </div>
-                ))
               )}
             </div>
-            {zonasConOrdenes.length > 0 && (
-              <div className="mt-5">
-                <Insight tono="blue">
-                  {zonasConOrdenes.length === 1
-                    ? `${zonasConOrdenes[0].nombre} concentra el 100% de la carga activa.`
-                    : zonasConOrdenes.length === 2
-                      ? `${zonasConOrdenes[0].nombre} concentra el ${pct(
-                          (zonasConOrdenes[0].total / total) * 100
-                        )} de la carga activa.`
-                      : `${zonasConOrdenes[0].nombre} y ${zonasConOrdenes[1].nombre} concentran ${pct(
-                          ((zonasConOrdenes[0].total + zonasConOrdenes[1].total) / total) * 100
-                        )} de la carga activa.`}
-                </Insight>
-              </div>
+            {area !== 'RI' && pctPrioritarias > 0 && (
+              <p className="mt-5 text-xs text-rose-600">{pct(pctPrioritarias)} requiere atención prioritaria</p>
             )}
-          </Panel>
+          </section>
 
-          <Panel titulo="Distribución por barrio" subtitulo="Top 5 barrios y agrupación del resto">
+          <section className="bg-white rounded-3xl border border-slate-200/70 p-7">
+            <p className={tituloSeccion}>Barrios con más trabajo</p>
             {barrios.top.length === 0 ? (
-              <p className="text-sm text-slate-400">No hay barrios identificados.</p>
+              <p className="mt-6 text-sm text-slate-400">No hay barrios identificados.</p>
             ) : (
               <>
-                <div className="flex h-3 rounded-full overflow-hidden bg-slate-100">
-                  {barrios.top.map((b, i) => (
-                    <div
-                      key={`${b.nombre}||${b.localidad}`}
-                      title={`${b.nombre} (${b.localidad}): ${b.total}`}
-                      style={{ width: `${total > 0 ? (b.total / total) * 100 : 0}%`, background: BARRIO_COLORES[i] }}
-                    />
-                  ))}
-                  {barrios.otros > 0 && (
-                    <div
-                      title={`Otros: ${barrios.otros}`}
-                      style={{ width: `${total > 0 ? (barrios.otros / total) * 100 : 0}%`, background: BARRIO_COLORES[5] }}
-                    />
-                  )}
-                </div>
-
-                <div className="mt-4 space-y-2.5 text-sm">
-                  {barrios.top.map((b, i) => (
-                    <div key={`${b.nombre}||${b.localidad}`} className="flex items-center justify-between gap-3 min-w-0">
+                <ul className="mt-6 space-y-3.5 text-sm">
+                  {barrios.top.map((b) => (
+                    <li key={`${b.nombre}||${b.localidad}`} className="flex items-center justify-between gap-3 min-w-0">
                       <span className="flex items-center gap-2 min-w-0">
-                        <span className="w-2 h-2 rounded-full shrink-0" style={{ background: BARRIO_COLORES[i] }} />
-                        <span className="truncate text-slate-700" title={b.nombre}>
-                          {b.nombre}
-                        </span>
+                        <span className="truncate text-slate-700" title={b.nombre}>{nombreBonito(b.nombre)}</span>
                         <LocalidadTag nombre={b.localidad} />
                       </span>
-                      <span className="font-semibold text-slate-900">{b.total}</span>
-                    </div>
+                      <span className="tabular-nums font-semibold text-slate-900">{b.total}</span>
+                    </li>
                   ))}
                   {barrios.otros > 0 && (
-                    <div className="flex items-center justify-between gap-3">
-                      <span className="flex items-center gap-2 text-slate-600">
-                        <span className="w-2 h-2 rounded-full shrink-0" style={{ background: BARRIO_COLORES[5] }} />
-                        Otros
-                        <span className="text-xs text-slate-400">
-                          ({barrios.resto.length} {barrios.resto.length === 1 ? 'barrio' : 'barrios'})
-                        </span>
-                      </span>
-                      <span className="font-semibold text-slate-900">{barrios.otros}</span>
-                    </div>
+                    <li className="flex items-center justify-between gap-3 text-slate-400">
+                      <span>Otros ({barrios.resto.length})</span>
+                      <span className="tabular-nums">{barrios.otros}</span>
+                    </li>
                   )}
-                </div>
-
-                <p className="mt-4 text-sm text-blue-600">
-                  {barrios.top[0].nombre} ({barrios.top[0].localidad}) lidera entre los barrios identificados con{' '}
-                  {barrios.top[0].total} {barrios.top[0].total === 1 ? 'orden' : 'órdenes'}.
-                </p>
-
+                </ul>
                 {verTodosBarrios && barrios.resto.length > 0 && (
-                  <div className="mt-4 pt-4 border-t border-slate-100 max-h-[300px] overflow-y-auto pr-1 space-y-2.5 text-sm">
+                  <ul className="mt-4 pt-4 border-t border-slate-100 max-h-[300px] overflow-y-auto pr-1 space-y-3 text-sm">
                     {barrios.resto.map((b) => (
-                      <div key={`${b.nombre}||${b.localidad}`} className="flex items-center justify-between gap-3 min-w-0">
+                      <li key={`${b.nombre}||${b.localidad}`} className="flex items-center justify-between gap-3 min-w-0">
                         <span className="flex items-center gap-2 min-w-0">
                           <span className="truncate text-slate-700" title={b.nombre}>
-                            {b.nombre === 'SIN BARRIO' ? 'Sin barrio registrado' : b.nombre}
+                            {b.nombre === 'SIN BARRIO' ? 'Sin barrio registrado' : nombreBonito(b.nombre)}
                           </span>
                           <LocalidadTag nombre={b.localidad} />
                         </span>
-                        <span className="font-semibold text-slate-900">{b.total}</span>
-                      </div>
+                        <span className="tabular-nums font-semibold text-slate-900">{b.total}</span>
+                      </li>
                     ))}
-                  </div>
+                  </ul>
                 )}
-
                 {barrios.resto.length > 0 && (
                   <button
                     onClick={() => setVerTodosBarrios((v) => !v)}
-                    className="mt-4 w-full py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-600 hover:bg-slate-50 transition-colors"
+                    className="mt-5 text-sm font-medium text-slate-500 hover:text-blue-600 transition-colors"
                   >
-                    {verTodosBarrios ? 'Ver menos' : `Ver más barrios (${barrios.resto.length})`}
+                    {verTodosBarrios ? 'Ver menos' : `Ver ${barrios.resto.length} barrios más`}
                   </button>
                 )}
               </>
             )}
-          </Panel>
-
-          <Panel titulo="Antigüedad de órdenes" subtitulo={`Tiempo abierto de las ${total} órdenes activas`}>
-            <div className="space-y-4">
-              {antiguedad.map((a) => (
-                <div key={a.key}>
-                  <div className="flex items-center justify-between text-sm">
-                    <span className="inline-flex items-center gap-2 font-medium text-slate-800">
-                      <span className="w-2 h-2 rounded-full" style={{ background: a.color }} />
-                      {a.label}
-                    </span>
-                    <span>
-                      <strong className="text-slate-900">{a.total}</strong>{' '}
-                      <span className="text-xs text-slate-400">{pct(total > 0 ? (a.total / total) * 100 : 0)} del total</span>
-                    </span>
-                  </div>
-                  <div className="mt-1.5 h-2 rounded-full overflow-hidden" style={{ background: a.track }}>
-                    <div
-                      className="h-full rounded-full transition-all duration-500"
-                      style={{ width: `${(a.total / maxAntiguedad) * 100}%`, background: a.color }}
-                    />
-                  </div>
-                </div>
-              ))}
-            </div>
-            <div className="mt-5">
-              {vencidas > 0 ? (
-                <Insight tono="red">
-                  {pct(pctVencidas)} de las órdenes activas lleva {DIAS_VENCIDA} días o más.
-                </Insight>
-              ) : (
-                <Insight tono="green">Ninguna orden activa supera los {DIAS_VENCIDA - 1} días.</Insight>
-              )}
-            </div>
-          </Panel>
+          </section>
         </div>
       </div>
-
-      {/* Fila 3: Flujo del día (solo SA) */}
-      {area !== 'RI' && (
-      <Panel
-        titulo="Flujo del día"
-        subtitulo={
-          creadasHoy !== null
-            ? `Órdenes creadas frente a cerradas hasta las ${horaAhoraTexto}`
-            : `Órdenes cerradas hasta las ${horaAhoraTexto}`
-        }
-        badge={estadoFlujo ? <Pill tono={estadoFlujo.tono}>{estadoFlujo.texto}</Pill> : undefined}
-      >
-        {creadasHoy !== null ? (
-          <div className="grid grid-cols-[1fr_auto_1fr_auto_1fr] items-center gap-3">
-            <div className="rounded-xl bg-slate-50 px-4 py-3">
-              <p className="text-[11px] font-semibold tracking-wide text-slate-400 uppercase">Creadas</p>
-              <p className="text-3xl font-bold text-blue-600 leading-tight">{creadas}</p>
-            </div>
-            <span className="text-slate-400 text-lg">−</span>
-            <div className="rounded-xl bg-slate-50 px-4 py-3">
-              <p className="text-[11px] font-semibold tracking-wide text-slate-400 uppercase">Cerradas</p>
-              <p className="text-3xl font-bold text-emerald-700 leading-tight">{cerradas}</p>
-            </div>
-            <span className="text-slate-400 text-lg">=</span>
-            <div className="rounded-xl bg-slate-50 px-4 py-3">
-              <p className="text-[11px] font-semibold tracking-wide text-slate-400 uppercase">Backlog neto</p>
-              <p
-                className={`text-3xl font-bold leading-tight ${
-                  backlogNeto > 0 ? 'text-rose-600' : 'text-emerald-700'
-                }`}
-              >
-                {backlogNeto > 0 ? `+${backlogNeto}` : backlogNeto}
-              </p>
-            </div>
-          </div>
-        ) : (
-          <div className="rounded-xl bg-slate-50 px-4 py-3 inline-block min-w-[180px]">
-            <p className="text-[11px] font-semibold tracking-wide text-slate-400 uppercase">Cerradas hoy</p>
-            <p className="text-3xl font-bold text-emerald-700 leading-tight">{cerradas}</p>
-          </div>
-        )}
-
-        <div className="mt-6 flex items-end gap-6">
-          <div className="flex flex-col gap-1.5 text-xs text-slate-500 shrink-0 pb-6">
-            {creadasHoy !== null && (
-              <span className="inline-flex items-center gap-2">
-                <span className="w-2 h-2 rounded-sm bg-blue-600" /> Creadas
-              </span>
-            )}
-            <span className="inline-flex items-center gap-2">
-              <span className="w-2 h-2 rounded-sm bg-emerald-700" /> Cerradas
-            </span>
-          </div>
-          <div className="flex-1 flex items-end justify-around gap-2">
-            {franjas.map((f) => (
-              <div key={f.inicio} className="flex flex-col items-center">
-                <div className="flex items-end gap-1 h-[76px]">
-                  {creadasHoy !== null && (
-                    <div
-                      title={`${f.creadas} creadas`}
-                      className="w-3.5 rounded-t"
-                      style={{ height: altoBarra(f.creadas), background: '#2563EB' }}
-                    />
-                  )}
-                  <div
-                    title={`${f.cerradas} cerradas`}
-                    className="w-3.5 rounded-t"
-                    style={{ height: altoBarra(f.cerradas), background: '#15803D' }}
-                  />
-                </div>
-                <span className="mt-2 text-[11px] text-slate-400 whitespace-nowrap">{f.etiqueta}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-        {creadasHoy === null && (
-          <p className="mt-4 text-xs text-slate-400">
-            Para ver también las órdenes creadas, falta registrar la hora de entrada de cada orden (columna creado_en).
-          </p>
-        )}
-      </Panel>
-      )}
-
-      {/* Mapa de calor (solo SA) */}
-      {area !== 'RI' && (
-      <Panel
-        titulo="Mapa de calor operativo"
-        subtitulo="Concentración de órdenes por localidad y tipo de trabajo"
-        badge={
-          topEmergencias ? (
-            <Pill tono="red">
-              <span className="w-1.5 h-1.5 rounded-full bg-rose-500" />
-              Más emergencias en {topEmergencias.nombre} ({topEmergencias.n})
-            </Pill>
-          ) : undefined
-        }
-      >
-        {heat.filas.length === 0 ? (
-          <p className="text-sm text-slate-400">No hay órdenes activas.</p>
-        ) : (
-          <>
-            <div
-              className="grid gap-2 items-center"
-              style={{ gridTemplateColumns: `minmax(150px, 1.1fr) repeat(${categoriasVisibles.length}, minmax(0, 1fr))` }}
-            >
-              <span className="text-[11px] font-semibold tracking-wide text-slate-400 uppercase">Localidad</span>
-              {categoriasVisibles.map((c) => (
-                <span key={c.key} className="text-xs text-slate-500 text-center">
-                  {c.label}
-                </span>
-              ))}
-              {heat.filas.map((f) => (
-                <React.Fragment key={f.nombre}>
-                  <div className="flex items-baseline justify-between gap-2 pr-2">
-                    <span className="text-sm font-semibold text-slate-900">{f.nombre}</span>
-                    <span className="text-xs text-slate-400">{f.total} total</span>
-                  </div>
-                  {f.celdas.map((v, i) => (
-                    <div
-                      key={categoriasVisibles[i].key}
-                      className="h-11 rounded-lg flex items-center justify-center text-sm font-bold"
-                      style={ESTILO_CELDA[nivelCelda(v)]}
-                    >
-                      {v}
-                    </div>
-                  ))}
-                </React.Fragment>
-              ))}
-            </div>
-            <div className="mt-4 flex items-center justify-between gap-4 flex-wrap">
-              <div className="flex items-center gap-2">
-                <Pill tono="green">Normal</Pill>
-                <Pill tono="amber">Atención</Pill>
-                <Pill tono="red">Crítico</Pill>
-                <span className="text-xs text-slate-400">Intensidad relativa a la mayor concentración</span>
-              </div>
-              <span className="text-xs text-slate-400">
-                Totales por columna: {categoriasVisibles.map((c) => porCategoria[c.key]).join(' · ')}
-              </span>
-            </div>
-          </>
-        )}
-      </Panel>
-      )}
     </div>
   );
 }

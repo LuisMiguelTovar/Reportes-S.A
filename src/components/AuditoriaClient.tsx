@@ -3,8 +3,6 @@
 import { ESCALA_PANEL } from '@/lib/escala';
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import * as XLSX from 'xlsx';
-import UserProfile from '@/components/UserProfile';
-import NotificationsBell from '@/components/NotificationsBell';
 import { supabase } from '@/lib/supabase';
 import JSZip from 'jszip';
 import { saveAs } from 'file-saver';
@@ -16,6 +14,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import RecepcionModal from '@/components/RecepcionModal';
 import UnirRcModal from '@/components/UnirRcModal';
 import {
+  EVENTO_SMARTFLEX,
   useMarcasSmartflex,
   formatoFechaHora,
   marcarSmartflex,
@@ -67,6 +66,22 @@ type Tecnico = {
   nombre: string;
 };
 
+const calcularDiasSLA = (fechaAsignacion?: string, fechaFin?: string) => {
+  if (!fechaAsignacion) return 0;
+  const inicio = new Date(fechaAsignacion).getTime();
+  const fin = fechaFin ? new Date(fechaFin).getTime() : Date.now();
+  if (Number.isNaN(inicio) || Number.isNaN(fin)) return 0;
+  const dias = Math.floor((fin - inicio) / (1000 * 60 * 60 * 24));
+  return dias > 0 ? dias : 0;
+};
+
+const formatearFechaPura = (fecha?: string | null): string => {
+  if (!fecha) return '—';
+  const [year, month, day] = fecha.split('T')[0].split('-');
+  if (!year || !month || !day) return '—';
+  return `${day}/${month}/${year}`;
+};
+
 const causalLabelPorCodigo: Record<string, string> = {
   '9565': 'Inmueble solo',
   '9584': 'Trabajo ejecutado por tercero',
@@ -111,6 +126,21 @@ const partirTipo = (s?: string | null) => {
   const m = t.match(/^(\d{3,6})\s*[-–]\s*(.+)$/);
   const cuerpo = (m ? m[2] : t).trim().toLowerCase();
   return { codigo: m ? m[1] : '', texto: cuerpo ? cuerpo.charAt(0).toUpperCase() + cuerpo.slice(1) : '' };
+};
+
+// "1-RESIDENCIAL" → "Residencial"; "5218-HLGAS SERV ASOC" → "Hlgas Serv Asoc". Null-safe.
+const limpiarCodigoTitulo = (s?: string | null) => tituloEs(String(s ?? '').replace(/^\s*\d+\s*-\s*/, ''));
+// "08-12-2026 09:48:59" → "8/12/2026, 9:48 a. m." (si no coincide, devuelve el texto tal cual)
+const formatoFechaHoraAcordada = (s?: string | null) => {
+  const t = String(s ?? '').trim();
+  const m = t.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})(?:[ T](\d{1,2}):(\d{2})(?::\d{2})?)?$/);
+  if (!m) return t;
+  const dia = Number(m[1]); const mes = Number(m[2]); const anio = m[3];
+  if (m[4] === undefined) return `${dia}/${mes}/${anio}`;
+  let h = Number(m[4]); const min = m[5];
+  const suf = h >= 12 ? 'p. m.' : 'a. m.';
+  h = h % 12 === 0 ? 12 : h % 12;
+  return `${dia}/${mes}/${anio}, ${h}:${min} ${suf}`;
 };
 
 export default function AuditoriaClient() {
@@ -168,6 +198,37 @@ export default function AuditoriaClient() {
   const [filtrosCol, setFiltrosCol] = useState<FiltrosCol>(FILTROS_COL_VACIOS);
   const filtrosColRef = useRef<FiltrosCol>(FILTROS_COL_VACIOS);
   filtrosColRef.current = filtrosCol;
+
+  // Filtro por Smartflex: se resuelve primero qué órdenes tienen comentarios pendientes/registrados
+  // (tabla historial_ordenes) y luego se filtra la consulta principal con esa lista.
+  const [smartflexFilter, setSmartflexFilter] = useState<'todos' | 'pendiente' | 'pasado'>('todos');
+  const [smartflexIds, setSmartflexIds] = useState<string[] | null>(null);
+  const [smartflexRecortado, setSmartflexRecortado] = useState(false);
+  useEffect(() => {
+    if (smartflexFilter === 'todos') {
+      setSmartflexIds(null);
+      setSmartflexRecortado(false);
+      return;
+    }
+    let cancelado = false;
+    const cargarIds = async () => {
+      const { data, error } = await supabase
+        .from('historial_ordenes')
+        .select('orden_trabajo')
+        .eq('smartflex', smartflexFilter)
+        .range(0, 4999);
+      if (cancelado) return;
+      if (error || !data) { setSmartflexIds([]); return; }
+      const unicos = Array.from(new Set((data as { orden_trabajo: string }[]).map((r) => r.orden_trabajo)));
+      setSmartflexRecortado(unicos.length > 400);
+      setSmartflexIds(unicos.slice(0, 400)); // límite por el largo de la URL
+    };
+    setSmartflexIds(['__cargando__']);
+    cargarIds();
+    const alCambiar = () => { cargarIds(); };
+    window.addEventListener(EVENTO_SMARTFLEX, alCambiar);
+    return () => { cancelado = true; window.removeEventListener(EVENTO_SMARTFLEX, alCambiar); };
+  }, [smartflexFilter]);
   const [panelAbierto, setPanelAbierto] = useState(false);
   const botonFiltrosRef = useRef<HTMLButtonElement>(null);
   const listaRef = useRef<HTMLDivElement>(null);   // contenedor con scroll de la tabla
@@ -179,7 +240,7 @@ export default function AuditoriaClient() {
   const [conteoEstado, setConteoEstado] = useState<{ Efectiva: number; Cancelada: number } | null>(null);
   const [conteoAtajos, setConteoAtajos] = useState<{ hoy: number; ayer: number; sieteDias: number } | null>(null);
   const [opciones, setOpciones] = useState<{ barrio: string[]; localidad: string[]; tipo: string[] }>({ barrio: [], localidad: [], tipo: [] });
-  type ColFilterKey = 'fecha' | 'orden' | 'contrato' | 'direccion' | 'barrio' | 'localidad' | 'tipo' | 'estado' | 'tecnico';
+  type ColFilterKey = 'fecha' | 'orden' | 'contrato' | 'direccion' | 'barrio' | 'localidad' | 'tipo' | 'estado' | 'smartflex' | 'tecnico';
   const [openColFilter, setOpenColFilter] = useState<ColFilterKey | null>(null);
   const [colFilterPos, setColFilterPos] = useState<{ top: number; left: number } | null>(null);
   const colFilterRef = useRef<HTMLDivElement>(null);
@@ -204,7 +265,7 @@ export default function AuditoriaClient() {
       setColFilterPos(null);
     } else {
       const rect = e.currentTarget.getBoundingClientRect();
-      setColFilterPos({ top: rect.bottom + 4, left: Math.min(rect.left, window.innerWidth - 260) });
+      setColFilterPos({ top: (rect.bottom + 4) / ESCALA_PANEL, left: Math.max(8, Math.min(rect.left / ESCALA_PANEL, window.innerWidth / ESCALA_PANEL - 256)) });
       setOpenColFilter(col);
     }
   };
@@ -215,6 +276,8 @@ export default function AuditoriaClient() {
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [reporteOrden, setReporteOrden] = useState<Orden | null>(null);
+  const [obsAbierta, setObsAbierta] = useState(false);
+  useEffect(() => { setObsAbierta(false); }, [reporteOrden?.orden_trabajo]);
   const [itemsReporte, setItemsReporte] = useState<ItemReporte[]>([]);
   const [cargandoItems, setCargandoItems] = useState(false);
   const [modoEdicionItems, setModoEdicionItems] = useState(false);
@@ -233,6 +296,16 @@ export default function AuditoriaClient() {
   const [loadingHistorialAuditoria, setLoadingHistorialAuditoria] = useState(false);
   const [selectedOrders, setSelectedOrders] = useState<string[]>([]);
   const [isDownloading, setIsDownloading] = useState(false);
+  const [menuDescarga, setMenuDescarga] = useState(false);
+  const menuDescargaRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!menuDescarga) return;
+    const cerrar = (e: MouseEvent) => { if (menuDescargaRef.current && !menuDescargaRef.current.contains(e.target as Node)) setMenuDescarga(false); };
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') setMenuDescarga(false); };
+    document.addEventListener('mousedown', cerrar);
+    document.addEventListener('keydown', esc);
+    return () => { document.removeEventListener('mousedown', cerrar); document.removeEventListener('keydown', esc); };
+  }, [menuDescarga]);
   const [mostrarRecepcion, setMostrarRecepcion] = useState(false);
   const [mostrarUnirRc, setMostrarUnirRc] = useState(false);
   const [isReopening, setIsReopening] = useState<string | null>(null);
@@ -576,6 +649,7 @@ export default function AuditoriaClient() {
     }
     if (estado !== 'Todos los Estados') query.eq('estado', estado);
     if (soloDuplicadasRef.current) query.eq('alerta_orden', 'DUPLICADA_CERRADA');
+    if (smartflexIds) query.in('orden_trabajo', smartflexIds.length ? smartflexIds : ['__ninguna__']);
     if (f.tecnicos.length) query.in('id_tecnico_asignado', f.tecnicos);
     if (f.barrios.length) query.in('barrio', f.barrios);
     if (f.localidades.length) query.in('localidad', f.localidades);
@@ -594,7 +668,7 @@ export default function AuditoriaClient() {
       query.order('orden_trabajo', { ascending: false }); // desempate al paginar
     }
     return query;
-  }, [area]);
+  }, [area, smartflexIds]);
 
   const fetchOrdenes = useCallback(async () => {
     setLoadingOrdenes(true);
@@ -626,7 +700,7 @@ export default function AuditoriaClient() {
   useEffect(() => {
     setCurrentPage(1);
     setSelectedOrders([]);
-  }, [debouncedSearch, filtrosCol, estadoFilter, origenFilter, startDate, endDate, pageSize]);
+  }, [debouncedSearch, filtrosCol, estadoFilter, origenFilter, smartflexFilter, startDate, endDate, pageSize]);
 
   useEffect(() => {
     fetchOrdenes();
@@ -1233,7 +1307,7 @@ export default function AuditoriaClient() {
   const atajoActivo: string | null =
     atajos.find(a => a.id !== 'todas' && startDate === a.desde && endDate === a.hasta)?.id
     ?? (!startDate && !endDate ? 'todas' : null);
-  const opcionesBarrio = opciones.barrio.map(b => ({ value: b, label: tituloEs((b ?? '').replace(/^\s*\d+\s*-\s*/, '')) || b }));
+  const opcionesBarrio = opciones.barrio.map(b => ({ value: b, label: tituloEs((b ?? '').replace(/^\s*\d+\s*-\s*/, '').replace(/^\s*barrio\s+/i, '')) || b }));
   const opcionesLocalidad = opciones.localidad.map(l => ({ value: l, label: tituloEs(l) || l }));
   const opcionesTipo = opciones.tipo.map(t => {
     const p = partirTipo(t);
@@ -1268,6 +1342,7 @@ export default function AuditoriaClient() {
       quitar: () => setEstadoFilter('Todos los Estados'),
     });
   }
+  if (smartflexFilter !== 'todos') chipsActivos.push({ id: 'smf', texto: `Smartflex: ${smartflexFilter === 'pendiente' ? 'Por registrar' : 'Registradas'}${smartflexRecortado ? ' (primeras 400)' : ''}`, quitar: () => setSmartflexFilter('todos') });
   if (origenFilter !== 'Todas') chipsActivos.push({ id: 'ori', texto: 'Duplicadas cerradas', quitar: () => setOrigenFilter('Todas') });
 
   const nFiltros = chipsActivos.length;
@@ -1279,12 +1354,14 @@ export default function AuditoriaClient() {
     setFiltrosCol(FILTROS_COL_VACIOS);
     setEstadoFilter('Todos los Estados');
     setOrigenFilter('Todas');
+    setSmartflexFilter('todos');
   };
   const limpiarSoloFiltros = () => {   // botón "Limpiar filtros" de chips/panel: no toca búsqueda ni pestaña
     setStartDate('');
     setEndDate('');
     setFiltrosCol(FILTROS_COL_VACIOS);
     setOrigenFilter('Todas');
+    setSmartflexFilter('todos');
   };
   const numEfectivas = conteoEstado?.Efectiva ?? 0;
   const numCanceladas = conteoEstado?.Cancelada ?? 0;
@@ -1303,31 +1380,59 @@ export default function AuditoriaClient() {
           <p className="text-sm text-slate-500 mt-1">Historial de órdenes cerradas y descarga de documentos</p>
         </div>
         <div className="flex items-center gap-4">
-          <button 
-            onClick={downloadZipSoportes}
-            disabled={isDownloading}
-            className={`px-5 py-2.5 rounded-lg shadow-sm font-medium transition-colors flex items-center gap-2 text-sm text-white ${isDownloading ? 'bg-green-400 cursor-not-allowed' : 'bg-green-600 hover:bg-green-700'}`}
-          >
-            {isDownloading ? (
-              <>
-                <svg className="animate-spin h-5 w-5 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
-                Empaquetando...
-              </>
-            ) : (
-              <>
-                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" /></svg>
-                Descargar Soportes (ZIP)
-              </>
+          <div ref={menuDescargaRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setMenuDescarga(v => !v)}
+              disabled={isDownloading}
+              aria-haspopup="menu"
+              aria-expanded={menuDescarga}
+              className={`px-4 py-2.5 rounded-lg shadow-sm font-medium transition-colors flex items-center gap-2 text-sm text-white whitespace-nowrap ${isDownloading ? 'bg-green-400 cursor-not-allowed' : 'bg-green-600 hover:bg-green-700'}`}
+            >
+              {isDownloading ? (
+                <>
+                  <svg className="animate-spin h-5 w-5 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
+                  Empaquetando...
+                </>
+              ) : (
+                <>
+                  <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" /></svg>
+                  Descargar
+                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M19 9l-7 7-7-7" /></svg>
+                </>
+              )}
+            </button>
+            {menuDescarga && (
+              <div role="menu" className="menu-pop absolute right-0 top-full mt-1.5 z-30 w-60 rounded-xl border border-gray-200 bg-white p-1.5 shadow-lg">
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => { setMenuDescarga(false); downloadZipSoportes(); }}
+                  className="flex w-full items-start gap-3 rounded-lg px-3 py-2.5 text-left hover:bg-gray-50"
+                  style={{ minHeight: 44 }}
+                >
+                  <svg className="mt-0.5 w-5 h-5 shrink-0 text-green-700" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4" /></svg>
+                  <span>
+                    <span className="block text-sm font-medium text-slate-800">Soportes (ZIP)</span>
+                    <span className="block text-xs text-slate-500">PDFs y fotos de las órdenes</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => { setMenuDescarga(false); exportToExcel(); }}
+                  className="flex w-full items-start gap-3 rounded-lg px-3 py-2.5 text-left hover:bg-gray-50"
+                  style={{ minHeight: 44 }}
+                >
+                  <svg className="mt-0.5 w-5 h-5 shrink-0 text-slate-600" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" /></svg>
+                  <span>
+                    <span className="block text-sm font-medium text-slate-800">Reporte (Excel)</span>
+                    <span className="block text-xs text-slate-500">Listado con los filtros actuales</span>
+                  </span>
+                </button>
+              </div>
             )}
-          </button>
-
-          <button
-            onClick={exportToExcel}
-            className="border border-gray-300 text-gray-700 hover:bg-gray-50 px-5 py-2.5 rounded-lg shadow-sm font-medium transition-colors flex items-center gap-2 text-sm"
-          >
-            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" /></svg>
-            Descargar Reporte (Excel)
-          </button>
+          </div>
 
           <button
             type="button"
@@ -1347,10 +1452,6 @@ export default function AuditoriaClient() {
             Unir RC + fotos
           </button>
 
-          <div className="h-8 w-px bg-gray-200"></div>
-
-          <NotificationsBell />
-          <UserProfile />
         </div>
       </div>
 
@@ -1589,7 +1690,7 @@ export default function AuditoriaClient() {
       </div>
 
       <div className={`bg-white rounded-2xl shadow-xl border border-gray-100 overflow-hidden transition-opacity duration-150 ${loadingOrdenes && !isInitialLoad ? 'opacity-60 pointer-events-none' : 'opacity-100'}`}>
-        <div ref={listaRef} className="w-full overflow-auto" style={{ maxHeight: alturaLista ? `${alturaLista}px` : 'calc(var(--alto-pantalla) - 300px)', minHeight: 320 }}>
+        <div ref={listaRef} className="w-full overflow-auto scroll-fino" style={{ maxHeight: alturaLista ? `${alturaLista}px` : 'calc(var(--alto-pantalla) - 300px)', minHeight: 320 }}>
           <table className="w-full text-left border-separate border-spacing-0">
             <thead>
               <tr>
@@ -1837,6 +1938,43 @@ export default function AuditoriaClient() {
                 </th>
                 <th className="sticky top-0 z-10 bg-gray-50 border-b border-gray-200 py-2 px-3 text-xs uppercase text-gray-500 font-semibold tracking-wider">
                   <div className="flex items-center gap-1">
+                    <span>Smartflex</span>
+                    <button
+                      type="button"
+                      data-colfilter-caret="true"
+                      onClick={(e) => toggleColFilter('smartflex', e)}
+                      aria-label="Filtrar por Smartflex"
+                      className={`p-1 -m-1 rounded hover:bg-gray-200 inline-flex items-center gap-1 ${smartflexFilter !== 'todos' ? 'text-blue-600' : 'text-gray-400'}`}
+                    >
+                      {smartflexFilter !== 'todos' && <span className="w-1.5 h-1.5 rounded-full bg-blue-600 inline-block" />}
+                      <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M19 9l-7 7-7-7" /></svg>
+                    </button>
+                    {openColFilter === 'smartflex' && (
+                      <ExcelColumnFilter
+                        panelRef={colFilterRef}
+                        position={colFilterPos ?? { top: 0, left: 0 }}
+                        options={[
+                          { value: 'pendiente', label: 'Por registrar' },
+                          { value: 'pasado', label: 'Registrado' },
+                        ]}
+                        selected={smartflexFilter === 'todos' ? null : new Set([smartflexFilter])}
+                        onApply={(next) => {
+                          if (!next || next.size === 0 || next.size === 2) {
+                            setSmartflexFilter('todos');
+                          } else if (next.has('pendiente')) {
+                            setSmartflexFilter('pendiente');
+                          } else {
+                            setSmartflexFilter('pasado');
+                          }
+                          setOpenColFilter(null);
+                        }}
+                        onCancel={() => setOpenColFilter(null)}
+                      />
+                    )}
+                  </div>
+                </th>
+                <th className="sticky top-0 z-10 bg-gray-50 border-b border-gray-200 py-2 px-3 text-xs uppercase text-gray-500 font-semibold tracking-wider">
+                  <div className="flex items-center gap-1">
                     <span>Técnico</span>
                     <button
                       type="button"
@@ -1868,10 +2006,10 @@ export default function AuditoriaClient() {
                 </th>
               </tr>
             </thead>
-            <tbody className="text-xs text-gray-700">
+            <tbody className="text-[13px] text-slate-700">
               {filteredData.length === 0 ? (
                 <tr>
-                  <td colSpan={11} className="py-8 px-6 text-center text-gray-500">
+                  <td colSpan={12} className="py-8 px-6 text-center text-gray-500">
                     No hay órdenes en historial o que coincidan con los filtros.
                   </td>
                 </tr>
@@ -1898,11 +2036,11 @@ export default function AuditoriaClient() {
                           abrirFila(row);
                         }
                       }}
-                      className={`transition-colors cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-600 ${row.alerta_orden === 'DUPLICADA_CERRADA' ? 'bg-red-50 hover:bg-red-100/70' : row.fecha_recepcion ? 'bg-[#F0FAF8] hover:bg-[#E2F3EF]' : 'hover:bg-gray-50'}`}
+                      className={`transition-colors cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-600 ${row.alerta_orden === 'DUPLICADA_CERRADA' ? 'bg-red-50 hover:bg-red-100/70' : porPasar ? 'bg-[#FFFBEB] hover:bg-[#FEF3C7]' : 'hover:bg-gray-50'}`}
                     >
                       <td
                         className={`py-2 px-3 text-center ${bordeFila}`}
-                        style={row.alerta_orden === 'DUPLICADA_CERRADA' ? { boxShadow: 'inset 4px 0 0 #DC2626' } : porPasar ? { boxShadow: 'inset 4px 0 0 #B45309' } : undefined}
+                        style={row.alerta_orden === 'DUPLICADA_CERRADA' ? { boxShadow: 'inset 4px 0 0 #DC2626' } : undefined}
                       >
                         <input
                           type="checkbox"
@@ -1911,18 +2049,17 @@ export default function AuditoriaClient() {
                           onChange={() => handleSelectOne(row.orden_trabajo)}
                         />
                       </td>
-                      <td className={`py-2 px-3 text-gray-900 ${bordeFila}`}>
-                        {row.fecha_cierre ? new Date(row.fecha_cierre).toLocaleString('es-CO', {
-                          timeZone: 'America/Bogota',
-                          day: '2-digit',
-                          month: '2-digit',
-                          year: 'numeric',
-                          hour: '2-digit',
-                          minute: '2-digit',
-                          hour12: true
-                        }) : 'Sin fecha'}
+                      <td className={`py-1.5 px-3 text-gray-900 whitespace-nowrap ${bordeFila}`}>
+                        {row.fecha_cierre ? (
+                          <>
+                            {new Date(row.fecha_cierre).toLocaleDateString('es-CO', { timeZone: 'America/Bogota', day: '2-digit', month: '2-digit', year: 'numeric' })}
+                            <span className="ml-1.5 text-[12px] text-slate-500 tabular-nums">
+                              {new Date(row.fecha_cierre).toLocaleTimeString('es-CO', { timeZone: 'America/Bogota', hour: '2-digit', minute: '2-digit', hour12: true })}
+                            </span>
+                          </>
+                        ) : 'Sin fecha'}
                       </td>
-                      <td className={`py-2 px-3 font-medium text-gray-900 ${bordeFila}`}>
+                      <td className={`py-1.5 px-3 font-semibold text-[#0F2A5C] ${bordeFila}`}>
                         <span className="inline-flex items-center gap-1.5">
                           {row.orden_trabajo}
                           {row.fecha_recepcion && (
@@ -1936,52 +2073,52 @@ export default function AuditoriaClient() {
                           )}
                         </span>
                       </td>
-                      <td className={`py-2 px-3 text-gray-500 ${bordeFila}`}>{row.contrato}</td>
-                      <td className={`py-2 px-3 text-gray-500 max-w-[180px] truncate ${bordeFila}`} title={row.direccion || '-'}>{row.direccion || '-'}</td>
-                      <td className={`py-2 px-3 text-gray-500 max-w-[180px] truncate ${bordeFila}`} title={row.barrio || '-'}>{tituloEs((row.barrio ?? '').replace(/^\s*\d+\s*-\s*/, '')) || '-'}</td>
-                      <td className={`py-2 px-3 text-gray-500 max-w-[150px] truncate ${bordeFila}`} title={row.localidad || '-'}>{tituloEs(row.localidad) || '-'}</td>
-                      <td className={`py-2 px-3 text-gray-600 max-w-[240px] truncate ${bordeFila}`} title={row.descripcion_del_trabajo || '-'}>
+                      <td className={`py-1.5 px-3 text-slate-600 tabular-nums ${bordeFila}`}>{row.contrato}</td>
+                      <td className={`py-1.5 px-3 text-slate-600 max-w-[180px] truncate ${bordeFila}`} title={row.direccion || '-'}>{row.direccion || '-'}</td>
+                      <td className={`py-1.5 px-3 text-slate-600 max-w-[180px] truncate ${bordeFila}`} title={row.barrio || '-'}>{tituloEs((row.barrio ?? '').replace(/^\s*\d+\s*-\s*/, '').replace(/^\s*barrio\s+/i, '')) || '-'}</td>
+                      <td className={`py-1.5 px-3 text-slate-600 max-w-[150px] truncate ${bordeFila}`} title={row.localidad || '-'}>{tituloEs(row.localidad) || '-'}</td>
+                      <td className={`py-1.5 px-3 text-slate-700 max-w-[240px] truncate ${bordeFila}`} title={row.descripcion_del_trabajo || '-'}>
                         {(() => {
                           const tp = partirTipo(row.descripcion_del_trabajo);
                           return (
                             <>
-                              {tp.codigo && <span className="text-gray-400 tabular-nums mr-1.5">{tp.codigo}</span>}
+                              {tp.codigo && <span className="text-slate-500 tabular-nums mr-1.5">{tp.codigo}</span>}
                               {tp.texto || '-'}
                             </>
                           );
                         })()}
                       </td>
-                      <td className={`py-2 px-3 ${bordeFila}`}>
+                      <td className={`py-1.5 px-3 ${bordeFila}`}>
                         <span className="inline-flex items-center gap-2 font-medium text-gray-800">
                           <span aria-hidden="true" className={`w-2 h-2 rounded-full ${row.estado === 'Cancelada' ? 'bg-red-600' : 'bg-green-600'}`} />
                           {row.estado}
                         </span>
-                        {porPasar && (
-                          <p className="mt-1.5">
-                            <span
-                              className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[12px] font-semibold whitespace-nowrap"
-                              style={{ background: '#B45309', color: '#fff' }}
-                              title="Hay comentarios del técnico que aún no registras en Open Smartflex"
-                            >
-                              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>
-                              Pendiente en Smartflex{(marca?.pendientes ?? 0) > 1 ? ` · ${marca?.pendientes}` : ''}
-                            </span>
-                          </p>
-                        )}
-                        {enSmartflex && (
-                          <p className="mt-1.5 inline-flex items-center gap-1.5 text-[12px] font-medium whitespace-nowrap" style={{ color: '#475569' }} title="Todos los comentarios del técnico ya están registrados en Open Smartflex">
-                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#15803D" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
-                            Registrado en Smartflex
-                          </p>
-                        )}
                         {row.alerta_orden === 'DUPLICADA_CERRADA' && (
                           <p className="mt-1 text-[12px] font-semibold text-red-700 tabular-nums">
                             Duplicada de #{String(row.orden_relacionada || '')}
                           </p>
                         )}
                       </td>
+                      <td className={`py-1.5 px-3 whitespace-nowrap ${bordeFila}`}>
+                        {porPasar ? (
+                          <span
+                            className="inline-flex items-center gap-2 font-medium text-gray-800"
+                            title="Hay comentarios del técnico que aún no registras en Open Smartflex"
+                          >
+                            <span aria-hidden="true" className="w-2.5 h-2.5 rounded-full box-border" style={{ border: '2px solid #D97706', background: 'transparent' }} />
+                            Por registrar{(marca?.pendientes ?? 0) > 1 ? ` · ${marca?.pendientes}` : ''}
+                          </span>
+                        ) : enSmartflex ? (
+                          <span className="inline-flex items-center gap-1.5 font-medium" style={{ color: '#15803D' }} title="Todos los comentarios del técnico ya están registrados en Open Smartflex">
+                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
+                            Registrado
+                          </span>
+                        ) : (
+                          <span className="text-slate-400" aria-label="Sin comentarios por registrar">–</span>
+                        )}
+                      </td>
                       <td
-                        className={`py-2 px-3 text-gray-600 ${bordeFila}`}
+                        className={`py-1.5 px-3 text-gray-600 ${bordeFila}`}
                         title={getTecnicoNombre(row.id_tecnico_asignado) === 'Sin nombre en perfil' ? `Este técnico no tiene nombre en su perfil (id ${row.id_tecnico_asignado ?? ''})` : undefined}
                       >
                         {(() => {
@@ -1991,7 +2128,7 @@ export default function AuditoriaClient() {
                             : tituloEs(n);
                         })()}
                       </td>
-                      <td className={`py-2 px-3 text-center ${bordeFila}`}>
+                      <td className={`py-1.5 px-3 text-center ${bordeFila}`}>
                         <button
                           onClick={(e) => {
                             if (openMenuId === row.orden_trabajo) {
@@ -2000,18 +2137,18 @@ export default function AuditoriaClient() {
                             } else {
                               const rect = e.currentTarget.getBoundingClientRect();
                               const alturaMenuEstimada = 100;
-                              const espacioAbajo = window.innerHeight - rect.bottom;
+                              const espacioAbajo = (window.innerHeight - rect.bottom) / ESCALA_PANEL;
                               const top = espacioAbajo < alturaMenuEstimada
-                                ? rect.top + window.scrollY - alturaMenuEstimada - 4
-                                : rect.bottom + window.scrollY + 4;
+                                ? (rect.top + window.scrollY) / ESCALA_PANEL - alturaMenuEstimada - 4
+                                : (rect.bottom + window.scrollY) / ESCALA_PANEL + 4;
                               setMenuPosition({
                                 top,
-                                left: rect.right + window.scrollX - 224,
+                                left: (rect.right + window.scrollX) / ESCALA_PANEL - 224,
                               });
                               setOpenMenuId(row.orden_trabajo);
                             }
                           }}
-                          className="text-gray-400 hover:text-gray-700 hover:bg-gray-100 p-1.5 rounded-lg transition-colors"
+                          className="text-slate-500 hover:text-gray-800 hover:bg-gray-100 p-2.5 rounded-lg transition-colors"
                           title="Acciones"
                         >
                           <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 20 20">
@@ -2082,23 +2219,21 @@ export default function AuditoriaClient() {
           }
 
           return (
-            <div ref={pieRef} className="flex items-center justify-between p-4 border-t border-gray-100 bg-gray-50/50">
-              <p className="text-sm text-gray-500">
-                Mostrando <span className="font-medium text-gray-700">{from}</span> a{' '}
-                <span className="font-medium text-gray-700">{to}</span> de{' '}
-                <span className="font-medium text-gray-700">{totalCount}</span> órdenes
-              </p>
+            <div ref={pieRef} className="flex flex-col gap-3 p-4 border-t border-gray-100 bg-gray-50/50">
+              {(Object.keys(marcasSmartflex).length > 0 || ordenes.some((o: any) => o.fecha_recepcion)) && (
+                <div className="flex flex-wrap items-center gap-x-5 gap-y-1 pb-3 border-b border-gray-200/70 text-[12px] text-slate-600">
+                  <span className="font-medium text-slate-500">Leyenda</span>
               {Object.keys(marcasSmartflex).length > 0 && (
-              <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-[12px] text-slate-600">
+              <>
                 <span className="inline-flex items-center gap-2">
-                  <span className="inline-flex items-center rounded-full px-2 py-0.5 font-semibold text-white" style={{ background: '#B45309' }}>Pendiente en Smartflex</span>
-                  falta registrar el comentario del técnico
+                  <span aria-hidden="true" className="w-2.5 h-2.5 rounded-full box-border" style={{ border: '2px solid #D97706', background: 'transparent' }} />
+                  <span><b className="font-semibold text-[#0F2A5C]">Por registrar:</b> falta registrar el comentario del técnico</span>
                 </span>
                 <span className="inline-flex items-center gap-1.5">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#15803D" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
                   Registrado: ya está en Open Smartflex
                 </span>
-              </div>
+              </>
             )}
               {ordenes.some((o: any) => o.fecha_recepcion) && (
                 <span className="inline-flex items-center gap-1.5 text-[12px] text-slate-600">
@@ -2108,6 +2243,14 @@ export default function AuditoriaClient() {
                   Recibida en físico
                 </span>
               )}
+                </div>
+              )}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-sm text-gray-500">
+                Mostrando <span className="font-medium text-gray-700">{from}</span> a{' '}
+                <span className="font-medium text-gray-700">{to}</span> de{' '}
+                <span className="font-medium text-gray-700">{totalCount}</span> órdenes
+              </p>
               <label className="flex items-center gap-2 text-sm text-gray-500">
                 Filas por página
                 <select
@@ -2156,6 +2299,7 @@ export default function AuditoriaClient() {
                   →
                 </button>
               </div>
+              </div>
             </div>
           );
         })()}
@@ -2176,73 +2320,199 @@ export default function AuditoriaClient() {
           >
             {/* Cabecera fija */}
             <div className="shrink-0" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '16px 24px', background: '#fff', borderBottom: '1px solid #E3E9F4' }}>
-              <h2 id="reporte-titulo" style={{ margin: 0, fontSize: 20, fontWeight: 600, letterSpacing: '-0.01em', color: '#0F2A5C' }}>
-                Reporte de la orden <span style={{ fontVariantNumeric: 'tabular-nums' }}>#{reporteOrden.orden_trabajo}</span>
-              </h2>
-              <button
-                type="button"
-                onClick={cerrarReporte}
-                aria-label="Cerrar reporte de la orden"
-                style={{ width: 44, height: 44, borderRadius: 10, border: '1px solid #E3E9F4', background: '#fff', color: '#64748B', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
-              >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6 18L18 6M6 6l12 12" /></svg>
-              </button>
+              <div style={{ display: 'flex', alignItems: 'baseline', gap: '6px 14px', flexWrap: 'wrap', minWidth: 0 }}>
+                <h2 id="reporte-titulo" style={{ margin: 0, fontSize: 20, fontWeight: 600, letterSpacing: '-0.01em', color: '#0F2A5C' }}>
+                  Reporte de la orden <span style={{ fontVariantNumeric: 'tabular-nums' }}>#{reporteOrden.orden_trabajo}</span>
+                </h2>
+                {String(reporteOrden.solicitud ?? '').trim() !== '' && (
+                  <span style={{ fontSize: 13, color: '#64748B', fontVariantNumeric: 'tabular-nums' }}>
+                    Solicitud <span style={{ fontWeight: 600, color: '#0F2A5C' }}>{String(reporteOrden.solicitud).split(/\s+-\s+/)[0].trim()}</span>
+                  </span>
+                )}
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexShrink: 0 }}>
+                {(() => {
+                  const est = String(reporteOrden.estado || '');
+                  const tono = est === 'Efectiva' ? { bg: '#F0FDF4', fg: '#15803D', dot: '#16A34A' }
+                    : est === 'Cancelada' ? { bg: '#FEF2F2', fg: '#B91C1C', dot: '#DC2626' }
+                    : est === 'Programada' ? { bg: '#FFFBEB', fg: '#B45309', dot: '#D97706' }
+                    : { bg: '#EFF6FF', fg: '#1D4ED8', dot: '#2563EB' };
+                  return (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, height: 32, padding: '0 12px', borderRadius: 999, background: tono.bg, color: tono.fg, fontSize: 13, fontWeight: 600 }}>
+                      <span aria-hidden="true" style={{ width: 8, height: 8, borderRadius: '50%', background: tono.dot }} />
+                      {est || '—'}
+                    </span>
+                  );
+                })()}
+                <button
+                  type="button"
+                  onClick={cerrarReporte}
+                  aria-label="Cerrar reporte de la orden"
+                  style={{ width: 44, height: 44, borderRadius: 10, border: '1px solid #E3E9F4', background: '#fff', color: '#64748B', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                >
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6 18L18 6M6 6l12 12" /></svg>
+                </button>
+              </div>
             </div>
 
             {/* Cuerpo con scroll interno + degradado inferior */}
             <div style={{ position: 'relative', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
             <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '20px 24px 36px', background: '#F7F9FC', display: 'flex', flexDirection: 'column', gap: 16 }}>
 
-              {/* Resumen de la orden */}
-              <div style={{ ...rpt.tarjeta, overflow: 'hidden' }}>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '16px 24px', padding: '16px 20px' }}>
-                  <div>
-                    <p style={rpt.etiqueta}>Contrato</p>
-                    <p style={{ ...rpt.valor, fontVariantNumeric: 'tabular-nums' }}>{reporteOrden.contrato}</p>
+              {/* Aviso de orden doble / duplicada */}
+              {reporteOrden.alerta_orden ? (() => {
+                const alerta = String(reporteOrden.alerta_orden);
+                const rel = String(reporteOrden.orden_relacionada || '');
+                const rojo = alerta === 'POSIBLE_DUPLICADA' || alerta === 'DUPLICADA_CERRADA';
+                const texto = alerta === 'DUPLICADA_CERRADA'
+                  ? `Cerrada como duplicada de la orden #${rel}`
+                  : alerta === 'POSIBLE_DUPLICADA'
+                    ? `Posible duplicada: el contrato ${reporteOrden.contrato} tuvo la orden ${rel} cerrada hace 2-3 semanas. Probablemente ya se atendió.`
+                    : `Orden doble: el contrato ${reporteOrden.contrato} ya tiene la orden ${rel}.`;
+                return (
+                  <div role="status" style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '12px 16px', borderRadius: 12, flexShrink: 0, background: rojo ? '#FEF2F2' : '#FFF7ED', border: `1px solid ${rojo ? '#FECACA' : '#FED7AA'}`, color: rojo ? '#991B1B' : '#9A3412', fontSize: 13, fontWeight: 600, lineHeight: 1.5 }}>
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0 }}><path d="M12 3l10 18H2z" /><path d="M12 10v5M12 18h.01" /></svg>
+                    {texto}
                   </div>
-                  <div>
-                    <p style={rpt.etiqueta}>Solicitud</p>
-                    <p style={{ ...rpt.valor, fontVariantNumeric: 'tabular-nums' }}>{reporteOrden.solicitud || '—'}</p>
+                );
+              })() : null}
+
+              {/* Resumen de la orden + Datos de la solicitud (dos columnas) */}
+              {(() => {
+                const dias = calcularDiasSLA(reporteOrden.fecha_asignacion_ot, reporteOrden.fecha_cierre);
+                const colorSla = '#64748B';
+                const nombreUsuario = tituloEs(String(reporteOrden.nombre_usuario ?? '').trim());
+                const descTrabajo = String(reporteOrden.descripcion_del_trabajo ?? '').trim();
+                const esProgramada = reporteOrden.estado === 'Programada';
+                const barrioNombre = reporteOrden.barrio ? nombreBarrio(reporteOrden.barrio) : '';
+                const barrioTxt = barrioNombre && barrioNombre !== '—' ? (/^barrio\b/i.test(barrioNombre) ? barrioNombre : `Barrio ${barrioNombre}`) : '';
+                const localidadTxt = String(reporteOrden.localidad ?? '').trim();
+                const solicitudTxt = String(reporteOrden.solicitud ?? '').trim();
+                const tipoSolicitud = /\s-\s/.test(solicitudTxt) ? tituloEs(solicitudTxt.split(/\s+-\s+/).slice(1).join(' - ')) : '';
+                const campos = [
+                  { label: 'Tipo de solicitud', valor: tipoSolicitud },
+                  { label: 'Actividad', valor: limpiarCodigoTitulo(reporteOrden.actividad) },
+                  { label: 'Teléfono', valor: reporteOrden.telefono },
+                  { label: 'Categoría', valor: limpiarCodigoTitulo(reporteOrden.categoria) },
+                  { label: 'Tipo de inmueble', valor: limpiarCodigoTitulo(reporteOrden.tipo_inmueble) },
+                  { label: 'N.º de medidor', valor: reporteOrden.numero_medidor },
+                  { label: 'Marca del medidor', valor: tituloEs(reporteOrden.marca_medidor) },
+                  { label: 'Estado del producto', valor: limpiarCodigoTitulo(reporteOrden.estado_producto) },
+                  { label: 'Fecha y hora acordada', valor: formatoFechaHoraAcordada(reporteOrden.hora_acordada) },
+                  { label: 'Unidad operativa', valor: limpiarCodigoTitulo(reporteOrden.unidad_operativa) },
+                  { label: 'Plan comercial', valor: limpiarCodigoTitulo(reporteOrden.plan_comercial) },
+                ].filter((c) => String(c.valor ?? '').trim() !== '');
+                const observacion = String(reporteOrden.observacion_solicitud ?? '').trim();
+                const tab: React.CSSProperties = { fontVariantNumeric: 'tabular-nums' };
+                const dosCol: React.CSSProperties = { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '14px 20px' };
+                return (
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(380px, 1fr))', gap: 16, alignItems: 'start', flexShrink: 0 }}>
+                    <section aria-labelledby="reporte-resumen" style={{ ...rpt.tarjeta, padding: '16px 20px' }}>
+                      <h2 id="reporte-resumen" style={{ ...rpt.h2, marginBottom: 14 }}>Resumen de la orden</h2>
+                      <div style={dosCol}>
+                        <div style={{ minWidth: 0 }}>
+                          <p style={rpt.etiqueta}>Contrato</p>
+                          <p style={{ ...rpt.valor, ...tab }}>{reporteOrden.contrato || '—'}</p>
+                        </div>
+                        <div style={{ minWidth: 0 }}>
+                          <p style={rpt.etiqueta}>Duración (creación a cierre)</p>
+                          <p style={{ ...rpt.valor, ...tab }}>
+                            <span aria-hidden="true" style={{ display: 'inline-block', width: 8, height: 8, borderRadius: '50%', background: colorSla, marginRight: 8 }} />
+                            {dias} {dias === 1 ? 'día' : 'días'}
+                          </p>
+                        </div>
+                        <div style={{ minWidth: 0 }}>
+                          <p style={rpt.etiqueta}>Fecha de creación</p>
+                          <p style={{ ...rpt.valor, ...tab, whiteSpace: 'nowrap' }}>
+                            {reporteOrden.fecha_asignacion_ot ? new Date(reporteOrden.fecha_asignacion_ot).toLocaleDateString('es-CO', { timeZone: 'America/Bogota' }) : '—'}
+                          </p>
+                        </div>
+                        <div style={{ minWidth: 0 }}>
+                          <p style={rpt.etiqueta}>Fecha de cierre</p>
+                          <p style={{ ...rpt.valor, ...tab }}>
+                            {reporteOrden.fecha_cierre ? new Date(reporteOrden.fecha_cierre).toLocaleString('es-CO', { timeZone: 'America/Bogota', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true }) : '—'}
+                          </p>
+                        </div>
+                        {esProgramada && (
+                          <div style={{ minWidth: 0 }}>
+                            <p style={rpt.etiqueta}>Fecha programada</p>
+                            <p style={{ ...rpt.valor, ...tab, color: '#B45309', whiteSpace: 'nowrap' }}>{formatearFechaPura(reporteOrden.fecha_programada)}</p>
+                          </div>
+                        )}
+                        <div style={{ minWidth: 0 }}>
+                          <p style={rpt.etiqueta}>Técnico asignado</p>
+                          <p style={rpt.valor}>{nombrePersona(getTecnicoNombre(reporteOrden.id_tecnico_asignado)) || 'Sin asignar'}</p>
+                        </div>
+                        {reporteOrden.estado === 'Efectiva' && (
+                          <div style={{ minWidth: 0 }}>
+                            <p style={rpt.etiqueta}>Cuotas del servicio</p>
+                            <p style={{ ...rpt.valor, ...tab }}>{reporteOrden.numero_cuotas ?? '—'}</p>
+                          </div>
+                        )}
+                        <div style={{ minWidth: 0 }}>
+                          <p style={rpt.etiqueta}>Recepción en físico</p>
+                          {reporteOrden.fecha_recepcion ? (
+                            <p style={{ ...rpt.valor, ...tab, color: '#0F766E', display: 'flex', alignItems: 'center', gap: 6 }}>
+                              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
+                              {new Date(reporteOrden.fecha_recepcion).toLocaleString('es-CO', { timeZone: 'America/Bogota', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true })}
+                            </p>
+                          ) : (
+                            <p style={{ ...rpt.valor, color: '#64748B', fontWeight: 500 }}>Aún sin recepcionar</p>
+                          )}
+                        </div>
+                        <div style={{ gridColumn: 'span 2', paddingTop: 14, borderTop: '1px solid #E3E9F4', minWidth: 0 }}>
+                          <p style={rpt.etiqueta}>Dirección</p>
+                          <p style={rpt.valor}>{reporteOrden.direccion || '—'}</p>
+                          {(barrioTxt || localidadTxt) && (
+                            <p style={{ margin: '2px 0 0', fontSize: 13, color: '#64748B', overflowWrap: 'anywhere' }}>
+                              {barrioTxt}{barrioTxt && localidadTxt ? ' · ' : ''}{localidadTxt}
+                            </p>
+                          )}
+                        </div>
+                        {nombreUsuario && (
+                          <div style={{ gridColumn: 'span 2', minWidth: 0 }}>
+                            <p style={rpt.etiqueta}>Nombre de usuario</p>
+                            <p style={rpt.valor}>{nombreUsuario}</p>
+                          </div>
+                        )}
+                        <div style={{ gridColumn: 'span 2', minWidth: 0 }}>
+                          <p style={rpt.etiqueta}>Descripción del trabajo</p>
+                          <p style={{ margin: 0, fontSize: 14, fontWeight: 500, color: '#24324A', lineHeight: 1.5, overflowWrap: 'anywhere' }}>{descTrabajo ? limpiarCodigoTitulo(descTrabajo) : '—'}</p>
+                        </div>
+                      </div>
+                    </section>
+
+                    {campos.length > 0 && (
+                      <section aria-labelledby="reporte-solicitud" style={{ ...rpt.tarjeta, padding: '16px 20px' }}>
+                        <h2 id="reporte-solicitud" style={{ ...rpt.h2, marginBottom: 14 }}>Datos de la solicitud</h2>
+                        {campos.length > 0 && (
+                          <div style={dosCol}>
+                            {campos.map((c) => (
+                              <div key={c.label} style={{ minWidth: 0 }}>
+                                <p style={rpt.etiqueta}>{c.label}</p>
+                                <p style={{ margin: 0, fontSize: 14, fontWeight: 500, color: '#0F2A5C', lineHeight: 1.4, overflowWrap: 'anywhere', ...tab }}>{String(c.valor)}</p>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </section>
+                    )}
+                    {observacion && (
+                      <section aria-labelledby="reporte-observacion" style={{ ...rpt.tarjeta, padding: '16px 20px', gridColumn: '1 / -1' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 10 }}>
+                          <h2 id="reporte-observacion" style={rpt.h2}>Observación de la solicitud</h2>
+                          {observacion.length > 260 && (
+                            <button type="button" onClick={() => setObsAbierta((v) => !v)} aria-expanded={obsAbierta} style={{ ...rpt.botonSecundario, minHeight: 44, border: 0, background: 'transparent', color: '#1D4ED8', fontWeight: 600, padding: '0 8px' }}>
+                              {obsAbierta ? 'Ver menos' : 'Ver todo'}
+                            </button>
+                          )}
+                        </div>
+                        <p style={{ margin: 0, fontSize: 14, color: '#24324A', lineHeight: 1.6, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', borderLeft: '2px solid #CBD5E1', paddingLeft: 12, ...(obsAbierta || observacion.length <= 260 ? {} : { display: '-webkit-box', WebkitLineClamp: 4, WebkitBoxOrient: 'vertical' as const, overflow: 'hidden' }) }}>{observacion}</p>
+                      </section>
+                    )}
                   </div>
-                  <div>
-                    <p style={rpt.etiqueta}>N.º de medidor</p>
-                    <p style={{ ...rpt.valor, fontVariantNumeric: 'tabular-nums', overflowWrap: 'anywhere' }}>{reporteOrden.numero_medidor || '—'}</p>
-                  </div>
-                  <div>
-                    <p style={rpt.etiqueta}>Estado</p>
-                    <p style={rpt.valor}>
-                      <span aria-hidden="true" style={{ display: 'inline-block', width: 8, height: 8, borderRadius: '50%', background: reporteOrden.estado === 'Cancelada' ? '#DC2626' : '#16A34A', marginRight: 8 }} />
-                      {reporteOrden.estado}
-                    </p>
-                  </div>
-                  <div>
-                    <p style={rpt.etiqueta}>Fecha de cierre</p>
-                    <p style={{ ...rpt.valor, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
-                      {reporteOrden.fecha_cierre ? new Date(reporteOrden.fecha_cierre).toLocaleString('es-CO', { timeZone: 'America/Bogota', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true }) : '—'}
-                    </p>
-                  </div>
-                  <div style={{ minWidth: 0 }}>
-                    <p style={rpt.etiqueta}>Técnico</p>
-                    <p style={rpt.valor}>{nombrePersona(getTecnicoNombre(reporteOrden.id_tecnico_asignado)) || '—'}</p>
-                  </div>
-                  {reporteOrden.estado === 'Efectiva' && (
-                    <div>
-                      <p style={rpt.etiqueta}>Cuotas</p>
-                      <p style={{ ...rpt.valor, fontVariantNumeric: 'tabular-nums' }}>{reporteOrden.numero_cuotas ?? '—'}</p>
-                    </div>
-                  )}
-                </div>
-                <div style={{ padding: '14px 20px', borderTop: '1px solid #E3E9F4' }}>
-                  <p style={rpt.etiqueta}>Dirección</p>
-                  <p style={rpt.valor}>{reporteOrden.direccion || '—'}</p>
-                  <p style={{ margin: '2px 0 0', fontSize: 13, color: '#64748B' }}>Barrio {nombreBarrio(reporteOrden.barrio)}</p>
-                  {reporteOrden.alerta_orden === 'DUPLICADA_CERRADA' && (
-                    <p style={{ margin: '8px 0 0', fontSize: 13, fontWeight: 600, color: '#B91C1C' }}>
-                      Cerrada como duplicada de la orden #{String(reporteOrden.orden_relacionada || '')}
-                    </p>
-                  )}
-                </div>
-              </div>
+                );
+              })()}
 
               {/* Ítems ejecutados (solo órdenes Efectiva) */}
               {reporteOrden.estado === 'Efectiva' && (
@@ -2250,10 +2520,9 @@ export default function AuditoriaClient() {
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', marginBottom: 8 }}>
                     <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' }}>
                       <h2 id="reporte-items" style={rpt.h2}>Ítems ejecutados</h2>
-                      <span style={rpt.pista}>Si el técnico legalizó algo mal desde la app, corrígelo con Editar ítems</span>
                     </div>
                     {!modoEdicionItems ? (
-                      <button type="button" onClick={() => setModoEdicionItems(true)} style={rpt.botonSecundario}>
+                      <button type="button" onClick={() => setModoEdicionItems(true)} style={rpt.botonSecundario} title="Si el técnico legalizó algo mal desde la app, corrígelo aquí">
                         Editar ítems
                       </button>
                     ) : (
@@ -2499,21 +2768,35 @@ export default function AuditoriaClient() {
                                     {entradaCopiadaIndex === i ? '¡Copiado!' : (h.id && copiadasSf.includes(h.id)) ? 'Copiado' : 'Copiar'}
                                   </button>
                                 )}
-                                {h.smartflex && (
+                                {h.smartflex === 'pendiente' && (
                                   <button
                                     type="button"
                                     onClick={() => alternarSmartflex(h)}
-                                    title={h.smartflex === 'pendiente' ? 'Márcalo cuando ya lo hayas registrado en Open Smartflex' : 'Ya está en Open Smartflex. Clic para deshacer'}
+                                    title="Márcalo cuando ya lo hayas registrado en Open Smartflex"
                                     style={
-                                      h.smartflex === 'pendiente'
-                                        ? (h.id && copiadasSf.includes(h.id)
-                                            ? { ...rpt.botonSecundario, flexShrink: 0, padding: '0 14px', border: '1px solid #0F2A5C', background: '#0F2A5C', color: '#fff', fontWeight: 600 }
-                                            : { ...rpt.botonSecundario, flexShrink: 0, padding: '0 14px', border: '1px solid #B45309', background: '#fff', color: '#92400E', fontWeight: 600 })
-                                        : { ...rpt.botonSecundario, flexShrink: 0, padding: '0 14px', display: 'inline-flex', alignItems: 'center', gap: 6, border: '1px solid #15803D', background: '#fff', color: '#475569' }
+                                      h.id && copiadasSf.includes(h.id)
+                                        ? { ...rpt.botonSecundario, flexShrink: 0, padding: '0 14px', border: '1px solid #0F2A5C', background: '#0F2A5C', color: '#fff', fontWeight: 600 }
+                                        : { ...rpt.botonSecundario, flexShrink: 0, padding: '0 14px', border: '1px solid #B45309', background: '#fff', color: '#92400E', fontWeight: 600 }
                                     }
                                   >
-                                    {h.smartflex === 'pendiente' ? 'Marcar como registrado' : (<><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#15803D" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg> Registrado · Deshacer</>)}
+                                    Marcar como registrado
                                   </button>
+                                )}
+                                {h.smartflex && h.smartflex !== 'pendiente' && (
+                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 600, color: '#15803D' }}>
+                                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
+                                      Registrado en Smartflex
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => alternarSmartflex(h)}
+                                      title="Ya está en Open Smartflex. Clic para deshacer"
+                                      style={{ minHeight: 44, padding: '0 8px', border: 0, background: 'transparent', color: '#64748B', fontSize: 13, textDecoration: 'underline', cursor: 'pointer' }}
+                                    >
+                                      Deshacer
+                                    </button>
+                                  </span>
                                 )}
                                 </div>
                               </div>
@@ -2603,6 +2886,7 @@ export default function AuditoriaClient() {
                   );
                 })()}
               </section>
+
 
               {/* Editor de equipo de trabajo (solo órdenes Efectiva) — sin cambios */}
               {reporteOrden.estado === 'Efectiva' && (

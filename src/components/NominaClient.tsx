@@ -15,8 +15,6 @@ import {
   ResponsiveContainer,
 } from 'recharts';
 import { supabase } from '@/lib/supabase';
-import UserProfile from '@/components/UserProfile';
-import NotificationsBell from '@/components/NotificationsBell';
 
 // ───────────────────────── Tipos ─────────────────────────
 
@@ -878,9 +876,6 @@ export default function NominaClient() {
             <Svg d={ICONS.download} className="w-[18px] h-[18px]" />
             Descargar Excel
           </button>
-          <div className="h-8 w-px bg-slate-200" />
-          <NotificationsBell />
-          <UserProfile />
         </div>
       </div>
 

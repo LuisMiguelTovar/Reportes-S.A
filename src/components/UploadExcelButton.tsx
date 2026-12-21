@@ -336,16 +336,88 @@ const partirHtml = (html: string) => {
   return { prefix, paginas, suffix };
 };
 
-/** El HTML original muestra el comentario en un cuadro de alto fijo y sin scroll, por eso se corta
- *  y deja saltos de línea sueltos. Lo cambia por un solo párrafo que usa exactamente el mismo alto
- *  del cuadro original, así la orden nunca ocupa más hojas que antes. Si el texto no cabe, el
- *  sobrante se pierde con "…". */
+// ── Constantes de página Carta (fáciles de ajustar) ─────────────────────────
+const PAGE_W_MM   = 215.9;  // Letter width  (8.5 in)
+const PAGE_H_MM   = 279.4;  // Letter height (11 in)
+const MARGIN_MM   = 6;      // @page margin
+const SAFETY_PX   = 12;     // colchón para evitar hoja en blanco
+
+/** N.º de filas vacías (height 27 o 30) a eliminar al final de "ITEMS UTILIZADOS". */
+const FILAS_ITEMS_A_QUITAR = 3;
+
+/**
+ * Elimina las últimas N filas vacías de la tabla "ITEMS UTILIZADOS":
+ * <tr> con height="27" o "30" cuyas celdas contienen solo &nbsp; o espacios.
+ * Llama a esta función ANTES de completarObservacion en el pipeline de impresión.
+ */
+const quitarFilasItems = (pagina: string, cantidad = FILAS_ITEMS_A_QUITAR): string => {
+  const RE_FILA_VACIA = /<tr[^>]*height=["']?(?:27|30)["']?[^>]*>(?:\s*<td[^>]*>(?:&nbsp;|\s)*<\/td>)+\s*<\/tr>/gi;
+
+  // Limitar búsqueda a la sección "ITEMS UTILIZADOS" (hasta "Firma" si existe)
+  // para no eliminar por error filas vacías de la zona de firmas.
+  const mItems = /items(?:\s|&nbsp;|<[^>]*>)+utilizados/i.exec(pagina);
+  let inicio = 0;
+  let fin = pagina.length;
+  if (mItems) {
+    inicio = mItems.index;
+    const resto = pagina.slice(inicio);
+    const mFirma = /firma\b/i.exec(resto);
+    if (mFirma) {
+      fin = inicio + mFirma.index;
+    }
+  }
+
+  const buscarMatches = (desde: number, hasta: number) => {
+    const segmento = pagina.slice(desde, hasta);
+    const reCopy = new RegExp(RE_FILA_VACIA.source, 'gi');
+    const found: { index: number; len: number }[] = [];
+    let m: RegExpExecArray | null;
+    while ((m = reCopy.exec(segmento)) !== null) {
+      found.push({ index: desde + m.index, len: m[0].length });
+    }
+    return found;
+  };
+
+  let matches = buscarMatches(inicio, fin);
+  if (matches.length === 0 && (inicio > 0 || fin < pagina.length)) {
+    matches = buscarMatches(0, pagina.length);
+  }
+
+  // Quitar solo las últimas N filas vacías
+  const aEliminar = matches.slice(-cantidad);
+  if (aEliminar.length === 0) return pagina;
+
+  let result = pagina;
+  for (let i = aEliminar.length - 1; i >= 0; i--) {
+    const { index, len } = aEliminar[i];
+    result = result.slice(0, index) + result.slice(index + len);
+  }
+  return result;
+};
+
+/**
+ * Reemplaza el &lt;textarea&gt; "Comentario de la orden" por un &lt;div class="obs-comentario"&gt;
+ * que se estira para ocupar todo el espacio libre de la hoja Carta sin empujar la orden
+ * a una segunda hoja. La lógica es:
+ *   1. Limpia el texto: colapsa espacios/saltos, trim, minúsculas, escapa &, < y >.
+ *   2. Emite un div sin alto fijo ni line-clamp; solo con width y tipografía base.
+ *   3. El script inyectado en generarHtmlDepurado mide el alto disponible en JS
+ *      y asigna max-height + -webkit-line-clamp al div en cada orden.
+ * Si el comentario es corto no fuerza altura: solo limita el máximo.
+ * Si el texto sobra tras estirarse al máximo, se corta con "…".
+ */
 const completarObservacion = (pagina: string) =>
-  pagina.replace(/(<textarea[^>]*>)([\s\S]*?)<\/textarea>/gi, (_m, apertura: string, contenido: string) => {
-    const alto = parseInt(/height:\s*(\d+)px/i.exec(apertura)?.[1] || '60', 10);
-    const lineas = Math.max(1, Math.floor(alto / 16));
-    const parrafo = contenido.replace(/</g, '&lt;').replace(/\s+/g, ' ').trim();
-    return `<div style="width:800px;height:${alto}px;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:normal;word-wrap:break-word;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:${lineas};overflow:hidden;">${parrafo}</div>`;
+  pagina.replace(/(<textarea[^>]*>)([\s\S]*?)<\/textarea>/gi, (_m, _apertura: string, contenido: string) => {
+    // 1. Limpiar texto: colapsar espacios/saltos → un espacio, trim, minúsculas, escapar & < >
+    const texto = contenido
+      .replace(/[\r\n\t ]+/g, ' ')
+      .trim()
+      .toLowerCase()
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+    // 2. Div sin alto fijo; el script JS asignará max-height después de medir la orden
+    return `<div class="obs-comentario" style="width:800px;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.2;overflow:hidden;word-wrap:break-word;overflow-wrap:anywhere;white-space:normal;">${texto}</div>`;
   });
 
 const textoCreado = (iso?: string | null) => {
@@ -790,13 +862,151 @@ export default function UploadExcelButton({ onUploadSuccess }: UploadExcelButton
     }
   };
 
-  const generarHtmlDepurado = (d: Depuracion) =>
-    d.prefix +
-    d.filas
+  const generarHtmlDepurado = (d: Depuracion) => {
+    // ── CSS de página Carta y escala de impresión ──────────────────────────────
+    // Las tablas del original miden 1010 px. El ancho útil de Carta (215.9 mm)
+    // con margen @page de 6 mm a 96 dpi es: (215.9 - 2×6) × 96/25.4 ≈ 770.65 px.
+    // Factor de escala = anchoUtilPx / 1010 ≈ 0.7630.
+    // Se aplica en pantalla y en impresión para que la vista previa del blob
+    // coincida con lo que sale impreso. Se anula la altura/márgenes de SaltoDePagina
+    // para que nunca empuje un salto a una hoja en blanco.
+    const anchoUtilPx = (PAGE_W_MM - 2 * MARGIN_MM) * 96 / 25.4;
+    const SCALE = anchoUtilPx / 1010;
+    const cartaCSS = `<style>
+@page { size: letter portrait; margin: ${MARGIN_MM}mm; }
+html, body { margin: 0; padding: 0; }
+@media print { html, body { margin: 0; padding: 0; } }
+body > * { zoom: ${SCALE.toFixed(4)}; }
+h1.SaltoDePagina, .SaltoDePagina { margin: 0; padding: 0; height: 0; line-height: 0; font-size: 0; overflow: hidden; page-break-after: always; break-after: page; }
+</style>`;
+
+    // ── Script de ajuste dinámico del campo obs-comentario ──────────────────
+    // Agrupa los elementos de cada orden (bloques delimitados por SaltoDePagina),
+    // mide el alto del resto de la orden sin .obs-comentario (en px sin escalar)
+    // y asigna max-height = altoUtil - altoResto. Si el texto sobra, aplica
+    // -webkit-line-clamp con las líneas enteras que quepan para cortar con "…".
+    // Corre en "load" y en window.onbeforeprint (pestaña nueva y HTML descargado).
+    const adjustScript = `<script>
+(function () {
+  var PAGE_W_MM = ${PAGE_W_MM};
+  var PAGE_H_MM = ${PAGE_H_MM};
+  var MARGIN_MM = ${MARGIN_MM};
+  var SAFETY_PX = ${SAFETY_PX};
+  var SCALE     = ${SCALE.toFixed(4)};
+
+  function mm2px(mm) { return mm * 96 / 25.4; }
+
+  // Alto útil en px sin escalar = ((PAGE_H_MM - 2*MARGIN_MM) * 96 / 25.4) / factorEscala - SAFETY_PX
+  var PAGE_H_DOC = mm2px(PAGE_H_MM - 2 * MARGIN_MM) / SCALE - SAFETY_PX;
+
+  function ajustar() {
+    var saltos = document.querySelectorAll('h1.SaltoDePagina, .SaltoDePagina');
+    // Evitar hoja en blanco al final si el último SaltoDePagina cierra el documento
+    if (saltos.length > 0) {
+      var ultimo = saltos[saltos.length - 1];
+      var hayContenidoDespues = false;
+      var sig = ultimo.nextElementSibling;
+      while (sig) {
+        if (sig.tagName !== 'SCRIPT' && sig.tagName !== 'STYLE' && (sig.textContent || '').trim().length > 0) {
+          hayContenidoDespues = true;
+          break;
+        }
+        sig = sig.nextElementSibling;
+      }
+      if (!hayContenidoDespues) {
+        ultimo.style.pageBreakAfter = 'auto';
+        ultimo.style.breakAfter = 'auto';
+      }
+    }
+
+    var root = (saltos.length > 0 && saltos[0].parentElement) ? saltos[0].parentElement : document.body;
+    var bloques = [[]];
+    for (var i = 0; i < root.children.length; i++) {
+      var el = root.children[i];
+      if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE') continue;
+      if (el.classList && el.classList.contains('SaltoDePagina')) {
+        bloques.push([]);
+      } else {
+        bloques[bloques.length - 1].push(el);
+      }
+    }
+
+    bloques.forEach(function (bloque) {
+      if (!bloque.length) return;
+      var div = null;
+      for (var j = 0; j < bloque.length; j++) {
+        if (bloque[j].matches && bloque[j].matches('div.obs-comentario')) { div = bloque[j]; break; }
+        var found = bloque[j].querySelector ? bloque[j].querySelector('div.obs-comentario') : null;
+        if (found) { div = found; break; }
+      }
+      if (!div) return;
+
+      // Resetear estilos previos y medir el zoom efectivo que aplica getBoundingClientRect()
+      div.style.maxHeight = '';
+      div.style.display = 'block';
+      div.style.webkitLineClamp = '';
+      div.style.webkitBoxOrient = '';
+      div.style.overflow = 'hidden';
+
+      var rectW = div.getBoundingClientRect().width;
+      var offW = div.offsetWidth;
+      var zoomFactor = (offW > 0 && rectW > 0) ? (rectW / offW) : 1;
+      var lineH = parseFloat(window.getComputedStyle(div).lineHeight) || (14 * 1.2);
+      var altoNatural = div.getBoundingClientRect().height / zoomFactor;
+
+      // Medir el alto de todo lo demás de la orden SIN .obs-comentario
+      div.style.display = 'none';
+      var range = document.createRange();
+      range.setStartBefore(bloque[0]);
+      range.setEndAfter(bloque[bloque.length - 1]);
+      var altoResto = range.getBoundingClientRect().height / zoomFactor;
+
+      var espacio = Math.floor(PAGE_H_DOC - altoResto);
+      if (espacio < Math.ceil(lineH)) espacio = Math.ceil(lineH);
+
+      div.style.display = 'block';
+      div.style.maxHeight = espacio + 'px';
+      if (altoNatural > espacio) {
+        var lineas = Math.max(1, Math.floor(espacio / lineH));
+        div.style.display = '-webkit-box';
+        div.style.webkitBoxOrient = 'vertical';
+        div.style.webkitLineClamp = String(lineas);
+      }
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', ajustar);
+  } else {
+    ajustar();
+  }
+  window.addEventListener('load', ajustar);
+  window.onbeforeprint = ajustar;
+  if (window.matchMedia) {
+    var mq = window.matchMedia('print');
+    if (mq.addEventListener) {
+      mq.addEventListener('change', function (e) { if (e.matches) ajustar(); });
+    } else if (mq.addListener) {
+      mq.addListener(function (e) { if (e.matches) ajustar(); });
+    }
+  }
+})();
+</script>`;
+
+    // Inyectar CSS antes de </head> (o al inicio si no hay head).
+    // Inyectar script antes de </body> (dentro de suffix, o al final).
+    const prefix = /<\/head>/i.test(d.prefix)
+      ? d.prefix.replace(/<\/head>/i, cartaCSS + '\n</head>')
+      : cartaCSS + '\n' + d.prefix;
+    const cuerpo = d.filas
       .filter(f => f.orden === null || !f.yaImpresa || d.incluir.has(f.orden))
-      .map(f => completarObservacion(f.pagina))
-      .join('') +
-    d.suffix;
+      .map(f => quitarFilasItems(completarObservacion(f.pagina)))
+      .join('');
+    const suffix = /<\/body>/i.test(d.suffix)
+      ? d.suffix.replace(/<\/body>/i, adjustScript + '\n</body>')
+      : d.suffix + adjustScript;
+    return prefix + cuerpo + suffix;
+  };
 
   const blobDepurado = (d: Depuracion) => new Blob([generarHtmlDepurado(d)], { type: 'text/html;charset=utf-8' });
 
@@ -926,7 +1136,7 @@ export default function UploadExcelButton({ onUploadSuccess }: UploadExcelButton
       <button
         onClick={() => inputRef.current?.click()}
         disabled={loading}
-        className="bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 text-white px-4 py-2 rounded-lg font-medium text-sm transition flex items-center gap-2 shadow-sm whitespace-nowrap"
+        className="h-9 px-4 rounded-xl bg-[#0F2A5C] hover:bg-[#163a78] disabled:opacity-60 text-white text-[13px] font-semibold transition active:scale-[0.98] flex items-center gap-2 whitespace-nowrap"
       >
         {loading ? (
           <>
@@ -938,8 +1148,8 @@ export default function UploadExcelButton({ onUploadSuccess }: UploadExcelButton
           </>
         ) : (
           <>
-            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" /></svg>
-            Subir Archivo (Asignación)
+            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" /></svg>
+            Subir asignación
           </>
         )}
       </button>

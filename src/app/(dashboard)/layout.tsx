@@ -3,7 +3,7 @@
 import { useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { useAuth } from '@/contexts/AuthContext';
-import Sidebar from '@/components/Sidebar';
+import TopNav from '@/components/TopNav';
 import AreaProvider from '@/components/AreaProvider';
 
 export default function DashboardLayout({
@@ -49,10 +49,10 @@ export default function DashboardLayout({
 
   return (
     <AreaProvider>
-      <div className="flex h-full">
-        <Sidebar />
-        <main className="flex-1 h-full overflow-y-auto bg-[#F8FAFC] text-slate-800">
-          <div className="p-6">
+      <div className="flex flex-col h-full">
+        <TopNav />
+        <main className="flex-1 min-h-0 overflow-y-auto bg-[#F8FAFC] text-slate-800">
+          <div className="px-6 py-4">
             {children}
           </div>
         </main>

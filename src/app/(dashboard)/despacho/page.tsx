@@ -4,7 +4,7 @@ import NotificationsBell from '@/components/NotificationsBell';
 
 export default function DespachoPage() {
   return (
-    <div className="space-y-6 relative pb-24">
+    <div className="space-y-6 relative">
       <DespachoTableClient />
     </div>
   );

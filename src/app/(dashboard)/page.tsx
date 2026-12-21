@@ -32,7 +32,7 @@ export default async function DashboardPage() {
     // Órdenes activas (todo lo que no está cerrado)
     supabase
       .from('ordenes')
-      .select('orden_trabajo, estado, localidad, barrio, descripcion_del_trabajo, id_tecnico_asignado, contrato, fecha_asignacion_ot, plan_comercial')
+      .select('orden_trabajo, estado, localidad, barrio, descripcion_del_trabajo, id_tecnico_asignado, contrato, direccion, fecha_asignacion_ot, plan_comercial')
       .not('estado', 'in', '("Efectiva","Cancelada")')
       .eq('area', areaActiva),
     // Órdenes cerradas hoy (filas, no solo el conteo: se usan para efectivas/incumplidas y para el flujo por hora)

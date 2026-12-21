@@ -83,7 +83,7 @@ export default function MapRecorridos({ trayectoria }: MapRecorridosProps) {
       center={center}
       zoom={14}
       scrollWheelZoom
-      style={{ height: 'calc(100vh - 140px)', width: '100%', borderRadius: '1rem' }}
+      style={{ height: 'calc(var(--alto-pantalla) - 290px)', minHeight: 420, width: '100%', borderRadius: '1rem' }}
       className="z-0 shadow-lg"
     >
       {/* ── Control de capas base ──────────────────────────────────── */}

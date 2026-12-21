@@ -5,10 +5,9 @@ import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react'
 import { supabase } from '@/lib/supabase';
 import { useAuth } from '@/contexts/AuthContext';
 import UploadExcelButton from '@/components/UploadExcelButton';
-import UserProfile from '@/components/UserProfile';
-import NotificationsBell from '@/components/NotificationsBell';
 import { useArea } from '@/components/AreaProvider';
 import {
+  EVENTO_SMARTFLEX,
   useMarcasSmartflex,
   formatoFechaHora,
   marcarSmartflex,
@@ -134,9 +133,25 @@ const tituloEs = (s?: string | null): string => {
   return t.trim().toLowerCase().split(/\s+/).filter(Boolean)
     .map((p, i) => {
       const w = conTilde(p);
+      if (/^(i{1,3}|iv|v|vi{1,3}|ix|x)$/.test(w)) return w.toUpperCase(); // números romanos: Etapa II
       return i > 0 && CONECTORES.has(w) ? w : w.charAt(0).toUpperCase() + w.slice(1);
     })
     .join(' ');
+};
+
+// "1-RESIDENCIAL" -> "Residencial"; "5218-HLGAS SERV ASOC" -> "Hlgas Serv Asoc"
+const limpiarCodigoTitulo = (s?: unknown): string => tituloEs(String(s ?? '').replace(/^\s*\d+\s*-\s*/, ''));
+// "17-12-2026 11:59:46" -> "17/12/2026, 11:59 a. m." (si no coincide, devuelve el texto tal cual)
+const formatoFechaHoraAcordada = (s?: unknown): string => {
+  const t = String(s ?? '').trim();
+  const m = t.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})(?:[ T](\d{1,2}):(\d{2})(?::\d{2})?)?$/);
+  if (!m) return t;
+  const dia = Number(m[1]); const mes = Number(m[2]); const anio = m[3];
+  if (m[4] === undefined) return `${dia}/${mes}/${anio}`;
+  let h = Number(m[4]); const min = m[5];
+  const suf = h >= 12 ? 'p. m.' : 'a. m.';
+  h = h % 12 === 0 ? 12 : h % 12;
+  return `${dia}/${mes}/${anio}, ${h}:${min} ${suf}`;
 };
 
 // "12137-TRABAJOS POR REPARACION" -> "Trabajos por reparación"
@@ -247,7 +262,7 @@ export default function DespachoTableClient() {
 
   // ── Filtros tipo Excel en encabezados de columna (selección múltiple) ──
   // Cada uno: null = "todas las opciones" (sin filtro). Set<string> = solo esos valores están incluidos.
-  type ExcelFilterKey = 'orden' | 'contrato' | 'ubicacion' | 'trabajo' | 'estado' | 'sla' | 'fechaProg' | 'fechaAsig' | 'tecnico' | 'alerta';
+  type ExcelFilterKey = 'orden' | 'contrato' | 'ubicacion' | 'trabajo' | 'estado' | 'sla' | 'fechaProg' | 'fechaAsig' | 'tecnico' | 'alerta' | 'smartflex' | 'direccion' | 'barrio';
 
   const [openColumnFilter, setOpenColumnFilter] = useState<ExcelFilterKey | null>(null);
   const [columnFilterPosition, setColumnFilterPosition] = useState<{ top: number; left: number } | null>(null);
@@ -305,6 +320,8 @@ export default function DespachoTableClient() {
 
   // ── Modal Reporte ──
   const [reporteOrden, setReporteOrden] = useState<Orden | null>(null);
+  const [obsAbierta, setObsAbierta] = useState(false);
+  useEffect(() => { setObsAbierta(false); }, [reporteOrden?.orden_trabajo]);
   const [itemsReporte, setItemsReporte] = useState<ItemReporte[]>([]);
   const [cargandoItems, setCargandoItems] = useState(false);
   const [historial, setHistorial] = useState<HistorialEntry[]>([]);
@@ -380,6 +397,41 @@ export default function DespachoTableClient() {
       timeStyle: 'short',
     });
 
+  // ── Filtro por Smartflex: primero se buscan las órdenes con comentarios por registrar / registrados ──
+  const [smartflexFilter, setSmartflexFilter] = useState<'todos' | 'pendiente' | 'pasado'>('todos');
+  const [smartflexIds, setSmartflexIds] = useState<string[] | null>(null);
+  const [smartflexRecortado, setSmartflexRecortado] = useState(false);
+  // Filtros por columna Dirección y Barrio (listas tipo Excel)
+  const [direccionSel, setDireccionSel] = useState<Set<string> | null>(null);
+  const [barrioSel, setBarrioSel] = useState<Set<string> | null>(null);
+  const [direccionesUnicas, setDireccionesUnicas] = useState<string[]>([]);
+  const [barriosUnicos, setBarriosUnicos] = useState<string[]>([]);
+  useEffect(() => {
+    if (smartflexFilter === 'todos') {
+      setSmartflexIds(null);
+      setSmartflexRecortado(false);
+      return;
+    }
+    let cancelado = false;
+    const cargarIds = async () => {
+      const { data, error } = await supabase
+        .from('historial_ordenes')
+        .select('orden_trabajo')
+        .eq('smartflex', smartflexFilter)
+        .range(0, 4999);
+      if (cancelado) return;
+      if (error || !data) { setSmartflexIds([]); return; }
+      const unicos = Array.from(new Set((data as { orden_trabajo: string }[]).map((r) => r.orden_trabajo)));
+      setSmartflexRecortado(unicos.length > 400);
+      setSmartflexIds(unicos.slice(0, 400)); // límite por el largo de la URL
+    };
+    setSmartflexIds(['__cargando__']);
+    cargarIds();
+    const alCambiar = () => { cargarIds(); };
+    window.addEventListener(EVENTO_SMARTFLEX, alCambiar);
+    return () => { cancelado = true; window.removeEventListener(EVENTO_SMARTFLEX, alCambiar); };
+  }, [smartflexFilter]);
+
   // ── Helper: construir query filtrada (compartido entre fetchOrdenes y CSV export) ──
   const buildFilteredQuery = useCallback((
     search: string,
@@ -443,6 +495,12 @@ export default function DespachoTableClient() {
         query.eq('id_tecnico_asignado', tecnico);
       }
     }
+
+    if (direccionSel && direccionSel.size > 0) query.in('direccion', Array.from(direccionSel));
+    if (barrioSel && barrioSel.size > 0) query.in('barrio', Array.from(barrioSel));
+
+    // Smartflex (por registrar / registrados)
+    if (smartflexIds) query.in('orden_trabajo', smartflexIds.length ? smartflexIds : ['__ninguna__']);
 
     // ── Filtros tipo Excel de columna (selección múltiple) ──
     if (ordenSel) query.in('orden_trabajo', Array.from(ordenSel));
@@ -531,7 +589,7 @@ export default function DespachoTableClient() {
     query.order('fecha_asignacion_ot', { ascending: true });
 
     return query;
-  }, [area]);
+  }, [area, smartflexIds, direccionSel, barrioSel]);
 
   // ── Fetch órdenes — paginado server-side ──
   const fetchOrdenes = useCallback(async () => {
@@ -588,6 +646,8 @@ export default function DespachoTableClient() {
     orden_trabajo: string;
     contrato: string;
     localidad: string;
+    direccion?: string;
+    barrio?: string;
     descripcion_del_trabajo?: string;
     fecha_asignacion_ot?: string;
     fecha_programada?: string;
@@ -597,7 +657,7 @@ export default function DespachoTableClient() {
   const fetchFilterOptions = useCallback(async () => {
     const { data } = await supabase
       .from('ordenes')
-      .select('orden_trabajo, contrato, localidad, descripcion_del_trabajo, fecha_asignacion_ot, fecha_programada')
+      .select('orden_trabajo, contrato, localidad, direccion, barrio, descripcion_del_trabajo, fecha_asignacion_ot, fecha_programada')
       .not('estado', 'in', '("Efectiva","Cancelada")')
       .eq('area', area)
       .returns<FilaFiltroOpciones[]>();
@@ -632,6 +692,8 @@ export default function DespachoTableClient() {
       return new Date(ya, ma - 1, da).getTime() - new Date(yb, mb - 1, db).getTime();
     });
 
+    setDireccionesUnicas([...new Set(data.map((d) => (d.direccion ?? '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'es')));
+    setBarriosUnicos([...new Set(data.map((d) => (d.barrio ?? '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'es')));
     setLocalidadesUnicas(locs);
     setDescripcionesUnicas(descs);
     setOrdenesUnicas(ordenes);
@@ -685,7 +747,7 @@ export default function DespachoTableClient() {
     setLimite(LOTE);
     setSelectedOrdenes([]);
     listaRef.current?.scrollTo({ top: 0 });
-  }, [debouncedSearch, localidadFilter, descripcionFilter, fechaFilter, tecnicoFilter, estadoFilter, ordenSelected, contratoSelected, ubicacionSelected, trabajoSelected, estadoColSelected, slaSelected, fechaProgSelected, fechaAsigSelected, tecnicoColSelected, alertaSelected]);
+  }, [debouncedSearch, localidadFilter, descripcionFilter, fechaFilter, tecnicoFilter, estadoFilter, ordenSelected, contratoSelected, ubicacionSelected, trabajoSelected, estadoColSelected, slaSelected, fechaProgSelected, fechaAsigSelected, tecnicoColSelected, alertaSelected, smartflexFilter, direccionSel, barrioSel]);
 
 
   // ── Fetch reactivo: cada vez que cambian filtros o página ──
@@ -873,6 +935,25 @@ export default function DespachoTableClient() {
   };
 
   // Helper: get technician name by id_usuario
+  // Nombres de quienes asignaron (por email → perfiles)
+  const [nombresAsignadores, setNombresAsignadores] = useState<Record<string, string>>({});
+  useEffect(() => {
+    const emails = Array.from(new Set(ordenes.map((o) => o.asignado_por).filter((e): e is string => typeof e === 'string' && !!e)))
+      .filter((e) => !(e in nombresAsignadores));
+    if (emails.length === 0) return;
+    let cancelado = false;
+    (async () => {
+      const { data } = await supabase.from('perfiles').select('email, nombre').in('email', emails);
+      if (cancelado) return;
+      const mapa: Record<string, string> = {};
+      emails.forEach((e) => { mapa[e] = ''; });
+      (data ?? []).forEach((p: { email: string; nombre: string }) => { mapa[p.email] = p.nombre; });
+      setNombresAsignadores((prev) => ({ ...prev, ...mapa }));
+    })();
+    return () => { cancelado = true; };
+  }, [ordenes, nombresAsignadores]);
+  const nombreAsignador = (email: string): string => nombreTitulo(nombresAsignadores[email] || '') || email;
+
   const getTecnicoNombre = (idUsuario?: string): string | null => {
     if (!idUsuario) return null;
     const found = tecnicos.find(t => t.id_usuario === idUsuario);
@@ -911,6 +992,16 @@ export default function DespachoTableClient() {
     }
   };
 
+  // Quién asignó y cuándo (columnas asignado_por / asignado_en de la tabla ordenes)
+  const marcaAsignacion = (): Record<string, unknown> => ({ asignado_por: user?.email ?? null, asignado_en: new Date().toISOString() });
+  // Si la base de datos aún no tiene esas columnas (error 42703), se asigna igual sin guardar quién ni cuándo.
+  const conRegistroAsignacion = async (ejecutar: (extra: Record<string, unknown>) => PromiseLike<{ error: { code?: string; message?: string } | null }>) => {
+    let r = await ejecutar(marcaAsignacion());
+    const faltanColumnas = r.error && (r.error.code === '42703' || r.error.code === 'PGRST204' || /asignado_(por|en)/i.test(r.error.message ?? ''));
+    if (faltanColumnas) r = await ejecutar({});
+    return r;
+  };
+
   const handleAsignarBloque = async () => {
     if (!selectedTecnicoId || selectedOrdenes.length === 0) return;
     setIsAssigning(true);
@@ -919,22 +1010,22 @@ export default function DespachoTableClient() {
       // 1. Órdenes seleccionadas que estén en 'Programada': se reasigna Y se
       //    reactiva a 'Pendiente' en la misma operación, para que vuelvan a
       //    aparecer en la app del técnico.
-      const { error: errorProgramadas } = await supabase
+      const { error: errorProgramadas } = await conRegistroAsignacion((extra) => supabase
         .from('ordenes')
-        .update({ id_tecnico_asignado: selectedTecnicoId, estado: 'Pendiente' })
+        .update({ id_tecnico_asignado: selectedTecnicoId, estado: 'Pendiente', ...extra })
         .in('orden_trabajo', selectedOrdenes)
-        .eq('estado', 'Programada');
+        .eq('estado', 'Programada'));
 
       // 2. El resto de las órdenes seleccionadas (no Programada): solo se
       //    reasigna el técnico, sin tocar su estado actual.
-      const { error: errorResto } = await supabase
+      const { error: errorResto } = await conRegistroAsignacion((extra) => supabase
         .from('ordenes')
-        .update({ id_tecnico_asignado: selectedTecnicoId })
+        .update({ id_tecnico_asignado: selectedTecnicoId, ...extra })
         .in('orden_trabajo', selectedOrdenes)
-        .neq('estado', 'Programada');
+        .neq('estado', 'Programada'));
 
       if (errorProgramadas || errorResto) {
-        console.error('Error al asignar órdenes:', errorProgramadas || errorResto);
+        console.error('Error al asignar órdenes:', (errorProgramadas || errorResto)?.message ?? errorProgramadas ?? errorResto);
         toast.error('Hubo un error al asignar las órdenes.');
       } else {
         toast.success('Órdenes asignadas exitosamente.');
@@ -986,15 +1077,19 @@ export default function DespachoTableClient() {
   const handleReasignarTecnicoModal = async (nuevoTecnicoId: string) => {
     if (!reporteOrden || !nuevoTecnicoId) return;
 
-    const updateData: Record<string, unknown> = { id_tecnico_asignado: nuevoTecnicoId };
+    let updateData: Record<string, unknown> = { id_tecnico_asignado: nuevoTecnicoId };
     if (reporteOrden.estado === 'Programada') {
       updateData.estado = 'Pendiente';
     }
+    const base = updateData;
 
-    const { error } = await supabase
-      .from('ordenes')
-      .update(updateData)
-      .eq('orden_trabajo', reporteOrden.orden_trabajo);
+    const { error } = await conRegistroAsignacion((extra) => {
+      updateData = { ...base, ...extra };
+      return supabase
+        .from('ordenes')
+        .update(updateData)
+        .eq('orden_trabajo', reporteOrden.orden_trabajo);
+    });
 
     if (!error) {
       setReporteOrden(prev => prev ? { ...prev, ...(updateData as Partial<Orden>) } : null);
@@ -1388,6 +1483,8 @@ export default function DespachoTableClient() {
       'Estado Asignación',
       'Técnico Asignado',
       'Fecha Programada',
+      'Asignada por',
+      'Fecha de asignación (técnico)',
     ];
 
     const escapeCSV = (value: string): string => {
@@ -1416,6 +1513,8 @@ export default function DespachoTableClient() {
         estadoAsig,
         tecnicoDisplay,
         fechaProg,
+        row.asignado_por ? nombreAsignador(String(row.asignado_por)) : '',
+        row.asignado_en ? formatoFechaHora(String(row.asignado_en)) : '',
       ].map(escapeCSV).join(',');
     });
 
@@ -1464,9 +1563,9 @@ export default function DespachoTableClient() {
 
   return (
     <>
-      <div className="flex justify-between items-center mb-4">
+      <div className="flex justify-between items-center mb-3">
         <div>
-          <h1 className="text-3xl font-bold text-slate-900 tracking-tight">Panel de Despacho</h1>
+          <h1 className="text-[26px] font-bold text-slate-900 tracking-tight">Panel de Despacho</h1>
           <p className="text-sm text-slate-500 mt-1">Asignación y gestión de órdenes pendientes</p>
         </div>
         <div className="flex items-center gap-4">
@@ -1474,16 +1573,14 @@ export default function DespachoTableClient() {
           <button
             onClick={handleExportCSV}
             disabled={totalCount === 0}
-            className="inline-flex items-center gap-2 px-4 py-2 border border-gray-300 rounded-lg text-sm font-medium text-gray-700 bg-white hover:bg-gray-50 shadow-sm transition disabled:opacity-40 disabled:cursor-not-allowed"
+            className="inline-flex items-center gap-2 h-9 px-3.5 rounded-xl border border-slate-200 bg-white text-[13px] font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 active:scale-[0.98] transition disabled:opacity-40 disabled:cursor-not-allowed"
           >
-            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+            <svg className="w-4 h-4 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
             </svg>
-            Descargar CSV
+            Exportar CSV
           </button>
           <UploadExcelButton onUploadSuccess={handleUploadSuccess} />
-          <NotificationsBell />
-          <UserProfile />
         </div>
       </div>
       {/* Controles de Filtros */}
@@ -1511,14 +1608,17 @@ export default function DespachoTableClient() {
           if (descripcionFilter !== 'Todas las Descripciones') chips.push({ id: 'tipo', texto: `Tipo: ${etiquetaTrabajo(descripcionFilter)}`, quitar: () => setDescripcionFilter('Todas las Descripciones') });
           if (tecnicoFilter !== 'Todos') chips.push({ id: 'tec', texto: `Técnico: ${nombreTecnico}`, quitar: () => setTecnicoFilter('Todos') });
           if (fechaFilter !== 'Todas') chips.push({ id: 'fecha', texto: `Fecha: ${fechaFilter}`, quitar: () => setFechaFilter('Todas') });
+          if (smartflexFilter !== 'todos') chips.push({ id: 'smf', texto: `Smartflex: ${smartflexFilter === 'pendiente' ? 'Por registrar' : 'Registrados'}${smartflexRecortado ? ' (primeras 400)' : ''}`, quitar: () => setSmartflexFilter('todos') });
+          if (direccionSel) chips.push({ id: 'dir', texto: direccionSel.size === 1 ? `Dirección: ${Array.from(direccionSel)[0]}` : `Direcciones: ${direccionSel.size}`, quitar: () => setDireccionSel(null) });
+          if (barrioSel) chips.push({ id: 'bar', texto: barrioSel.size === 1 ? `Barrio: ${tituloEs(formatBarrio(Array.from(barrioSel)[0]))}` : `Barrios: ${barrioSel.size}`, quitar: () => setBarrioSel(null) });
           if (alertaSelected !== null) chips.push({ id: 'alerta', texto: `Alerta: ${textoAlerta}`, quitar: () => setAlertaSelected(null) });
 
           const nPanel = chips.length;
           const hayFiltros =
-            searchTerm !== '' || nPanel > 0 || estadoFilter !== 'Todos' ||
+            searchTerm !== '' || nPanel > 0 || estadoFilter !== 'Todos' || smartflexFilter !== 'todos' || direccionSel !== null || barrioSel !== null ||
             [ordenSelected, contratoSelected, ubicacionSelected, trabajoSelected, estadoColSelected, slaSelected, fechaProgSelected, fechaAsigSelected, tecnicoColSelected].some(s => s !== null);
           const limpiarTodo = () => {
-            setSearchTerm(''); setLocalidadFilter('Todas'); setDescripcionFilter('Todas las Descripciones'); setFechaFilter('Todas'); setTecnicoFilter('Todos'); setEstadoFilter('Todos'); setAlertaSelected(null);
+            setSearchTerm(''); setLocalidadFilter('Todas'); setDescripcionFilter('Todas las Descripciones'); setFechaFilter('Todas'); setTecnicoFilter('Todos'); setEstadoFilter('Todos'); setAlertaSelected(null); setSmartflexFilter('todos'); setDireccionSel(null); setBarrioSel(null);
             setOrdenSelected(null);
             setContratoSelected(null);
             setUbicacionSelected(null);
@@ -1786,10 +1886,10 @@ export default function DespachoTableClient() {
       <div className={`bg-white rounded-2xl shadow-[0_8px_24px_rgba(15,23,42,0.05)] border border-gray-100 overflow-hidden p-6 mt-4 transition-opacity duration-150 ${loadingOrdenes && !isInitialLoad ? 'opacity-50' : 'opacity-100'}`}>
         <div
           ref={listaRef}
-          className="w-full overflow-auto"
+          className="w-full overflow-auto scroll-fino"
           style={{ maxHeight: alturaLista ? `${alturaLista}px` : 'calc(var(--alto-pantalla) - 330px)', minHeight: 320 }}
         >
-          <table className={`w-full ${mostrarAlerta ? 'min-w-[1320px]' : 'min-w-[1160px]'} text-left border-separate border-spacing-0 [&_tbody_td]:border-b [&_tbody_td]:border-[#EEF2F8]`}>
+          <table className={`w-full ${mostrarAlerta ? 'min-w-[1600px]' : 'min-w-[1440px]'} text-left border-separate border-spacing-0 [&_tbody_td]:border-b [&_tbody_td]:border-[#EEF2F8]`}>
             <thead className="sticky top-0 z-20 bg-gray-50 shadow-[0_1px_0_#E2E8F0]">
               <tr className="bg-gray-50 text-[12px] font-medium text-[#64748B]">
                 <th className="py-2.5 px-2.5 w-10">
@@ -1812,7 +1912,7 @@ export default function DespachoTableClient() {
                       onClick={(e) => {
                         e.stopPropagation();
                         const rect = e.currentTarget.getBoundingClientRect();
-                        setColumnFilterPosition({ top: rect.bottom + 4, left: rect.left });
+                        setColumnFilterPosition({ top: (rect.bottom + 4) / ESCALA_PANEL, left: Math.max(8, Math.min(rect.left / ESCALA_PANEL, window.innerWidth / ESCALA_PANEL - 256)) });
                         setOpenColumnFilter(p => p === 'orden' ? null : 'orden');
                       }}
                       aria-label="Filtrar columna Orden"
@@ -1843,7 +1943,7 @@ export default function DespachoTableClient() {
                       onClick={(e) => {
                         e.stopPropagation();
                         const rect = e.currentTarget.getBoundingClientRect();
-                        setColumnFilterPosition({ top: rect.bottom + 4, left: rect.left });
+                        setColumnFilterPosition({ top: (rect.bottom + 4) / ESCALA_PANEL, left: Math.max(8, Math.min(rect.left / ESCALA_PANEL, window.innerWidth / ESCALA_PANEL - 256)) });
                         setOpenColumnFilter(p => p === 'contrato' ? null : 'contrato');
                       }}
                       aria-label="Filtrar columna Contrato"
@@ -1864,20 +1964,80 @@ export default function DespachoTableClient() {
                   )}
                 </th>
 
-                {/* Ubicación */}
-                <th className="py-2.5 px-2.5 relative" style={{ width: '400px' }}>
+                {/* Dirección */}
+                <th className="py-2.5 px-2.5 relative" style={{ width: '300px' }}>
                   <div className="flex items-center gap-1">
-                    <span>Ubicación</span>
+                    <span>Dirección</span>
                     <button
                       type="button"
                       data-colfilter-caret="true"
                       onClick={(e) => {
                         e.stopPropagation();
                         const rect = e.currentTarget.getBoundingClientRect();
-                        setColumnFilterPosition({ top: rect.bottom + 4, left: rect.left });
+                        setColumnFilterPosition({ top: (rect.bottom + 4) / ESCALA_PANEL, left: Math.max(8, Math.min(rect.left / ESCALA_PANEL, window.innerWidth / ESCALA_PANEL - 256)) });
+                        setOpenColumnFilter(p => p === 'direccion' ? null : 'direccion');
+                      }}
+                      aria-label="Filtrar columna Dirección"
+                      className={`p-1.5 -m-1 rounded hover:bg-gray-200 ${direccionSel !== null ? 'text-blue-600' : 'text-gray-400'}`}
+                    >
+                      <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M19 9l-7 7-7-7" /></svg>
+                    </button>
+                  </div>
+                  {openColumnFilter === 'direccion' && (
+                    <ExcelColumnFilter
+                      panelRef={columnFilterRef}
+                      position={columnFilterPosition ?? { top: 0, left: 0 }}
+                      options={direccionesUnicas.map(d => ({ value: d, label: d }))}
+                      selected={direccionSel}
+                      onApply={(next) => { setDireccionSel(next && next.size > 0 ? next : null); setOpenColumnFilter(null); }}
+                      onCancel={() => setOpenColumnFilter(null)}
+                    />
+                  )}
+                </th>
+                {/* Barrio */}
+                <th className="py-2.5 px-2.5 relative" style={{ width: '170px' }}>
+                  <div className="flex items-center gap-1">
+                    <span>Barrio</span>
+                    <button
+                      type="button"
+                      data-colfilter-caret="true"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        setColumnFilterPosition({ top: (rect.bottom + 4) / ESCALA_PANEL, left: Math.max(8, Math.min(rect.left / ESCALA_PANEL, window.innerWidth / ESCALA_PANEL - 256)) });
+                        setOpenColumnFilter(p => p === 'barrio' ? null : 'barrio');
+                      }}
+                      aria-label="Filtrar columna Barrio"
+                      className={`p-1.5 -m-1 rounded hover:bg-gray-200 ${barrioSel !== null ? 'text-blue-600' : 'text-gray-400'}`}
+                    >
+                      <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M19 9l-7 7-7-7" /></svg>
+                    </button>
+                  </div>
+                  {openColumnFilter === 'barrio' && (
+                    <ExcelColumnFilter
+                      panelRef={columnFilterRef}
+                      position={columnFilterPosition ?? { top: 0, left: 0 }}
+                      options={barriosUnicos.map(b => ({ value: b, label: tituloEs(formatBarrio(b)).replace(/^Barrio\s+/, '') || b }))}
+                      selected={barrioSel}
+                      onApply={(next) => { setBarrioSel(next && next.size > 0 ? next : null); setOpenColumnFilter(null); }}
+                      onCancel={() => setOpenColumnFilter(null)}
+                    />
+                  )}
+                </th>
+                {/* Localidad */}
+                <th className="py-2.5 px-2.5 relative" style={{ width: '130px' }}>
+                  <div className="flex items-center gap-1">
+                    <span>Localidad</span>
+                    <button
+                      type="button"
+                      data-colfilter-caret="true"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        setColumnFilterPosition({ top: (rect.bottom + 4) / ESCALA_PANEL, left: Math.max(8, Math.min(rect.left / ESCALA_PANEL, window.innerWidth / ESCALA_PANEL - 256)) });
                         setOpenColumnFilter(p => p === 'ubicacion' ? null : 'ubicacion');
                       }}
-                      aria-label="Filtrar columna Ubicación"
+                      aria-label="Filtrar columna Localidad"
                       className={`p-1.5 -m-1 rounded hover:bg-gray-200 ${ubicacionSelected !== null ? 'text-blue-600' : 'text-gray-400'}`}
                     >
                       <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M19 9l-7 7-7-7" /></svg>
@@ -1905,7 +2065,7 @@ export default function DespachoTableClient() {
                       onClick={(e) => {
                         e.stopPropagation();
                         const rect = e.currentTarget.getBoundingClientRect();
-                        setColumnFilterPosition({ top: rect.bottom + 4, left: rect.left });
+                        setColumnFilterPosition({ top: (rect.bottom + 4) / ESCALA_PANEL, left: Math.max(8, Math.min(rect.left / ESCALA_PANEL, window.innerWidth / ESCALA_PANEL - 256)) });
                         setOpenColumnFilter(p => p === 'trabajo' ? null : 'trabajo');
                       }}
                       aria-label="Filtrar columna Trabajo"
@@ -1936,7 +2096,7 @@ export default function DespachoTableClient() {
                       onClick={(e) => {
                         e.stopPropagation();
                         const rect = e.currentTarget.getBoundingClientRect();
-                        setColumnFilterPosition({ top: rect.bottom + 4, left: rect.left });
+                        setColumnFilterPosition({ top: (rect.bottom + 4) / ESCALA_PANEL, left: Math.max(8, Math.min(rect.left / ESCALA_PANEL, window.innerWidth / ESCALA_PANEL - 256)) });
                         setOpenColumnFilter(p => p === 'estado' ? null : 'estado');
                       }}
                       aria-label="Filtrar columna Estado"
@@ -1956,6 +2116,44 @@ export default function DespachoTableClient() {
                     />
                   )}
                 </th>
+                {/* Smartflex */}
+                <th className="py-2.5 px-2.5 relative" style={{ width: '140px' }}>
+                  <div className="flex items-center gap-1">
+                    <span>Smartflex</span>
+                    <button
+                      type="button"
+                      data-colfilter-caret="true"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        setColumnFilterPosition({ top: (rect.bottom + 4) / ESCALA_PANEL, left: Math.max(8, Math.min(rect.left / ESCALA_PANEL, window.innerWidth / ESCALA_PANEL - 256)) });
+                        setOpenColumnFilter(p => p === 'smartflex' ? null : 'smartflex');
+                      }}
+                      aria-label="Filtrar columna Smartflex"
+                      className={`p-1.5 -m-1 rounded hover:bg-gray-200 ${smartflexFilter !== 'todos' ? 'text-blue-600' : 'text-gray-400'}`}
+                    >
+                      <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M19 9l-7 7-7-7" /></svg>
+                    </button>
+                  </div>
+                  {openColumnFilter === 'smartflex' && (
+                    <ExcelColumnFilter
+                      panelRef={columnFilterRef}
+                      position={columnFilterPosition ?? { top: 0, left: 0 }}
+                      options={[
+                        { value: 'pendiente', label: 'Por registrar' },
+                        { value: 'pasado', label: 'Registrado' },
+                      ]}
+                      selected={smartflexFilter === 'todos' ? null : new Set([smartflexFilter])}
+                      onApply={(next) => {
+                        if (!next || next.size === 0 || next.size === 2) setSmartflexFilter('todos');
+                        else if (next.has('pendiente')) setSmartflexFilter('pendiente');
+                        else setSmartflexFilter('pasado');
+                        setOpenColumnFilter(null);
+                      }}
+                      onCancel={() => setOpenColumnFilter(null)}
+                    />
+                  )}
+                </th>
 
                 {/* Días / SLA */}
                 {mostrarAlerta && (
@@ -1968,7 +2166,7 @@ export default function DespachoTableClient() {
                       onClick={(e) => {
                         e.stopPropagation();
                         const rect = e.currentTarget.getBoundingClientRect();
-                        setColumnFilterPosition({ top: rect.bottom + 4, left: rect.left });
+                        setColumnFilterPosition({ top: (rect.bottom + 4) / ESCALA_PANEL, left: Math.max(8, Math.min(rect.left / ESCALA_PANEL, window.innerWidth / ESCALA_PANEL - 256)) });
                         setOpenColumnFilter(p => p === 'alerta' ? null : 'alerta');
                       }}
                       aria-label="Filtrar columna Alerta"
@@ -2004,7 +2202,7 @@ export default function DespachoTableClient() {
                       onClick={(e) => {
                         e.stopPropagation();
                         const rect = e.currentTarget.getBoundingClientRect();
-                        setColumnFilterPosition({ top: rect.bottom + 4, left: rect.left });
+                        setColumnFilterPosition({ top: (rect.bottom + 4) / ESCALA_PANEL, left: Math.max(8, Math.min(rect.left / ESCALA_PANEL, window.innerWidth / ESCALA_PANEL - 256)) });
                         setOpenColumnFilter(p => p === 'sla' ? null : 'sla');
                       }}
                       aria-label="Filtrar columna Días / SLA"
@@ -2035,7 +2233,7 @@ export default function DespachoTableClient() {
                       onClick={(e) => {
                         e.stopPropagation();
                         const rect = e.currentTarget.getBoundingClientRect();
-                        setColumnFilterPosition({ top: rect.bottom + 4, left: rect.left });
+                        setColumnFilterPosition({ top: (rect.bottom + 4) / ESCALA_PANEL, left: Math.max(8, Math.min(rect.left / ESCALA_PANEL, window.innerWidth / ESCALA_PANEL - 256)) });
                         setOpenColumnFilter(p => p === 'fechaAsig' ? null : 'fechaAsig');
                       }}
                       aria-label="Filtrar columna Fecha de asignación"
@@ -2066,7 +2264,7 @@ export default function DespachoTableClient() {
                       onClick={(e) => {
                         e.stopPropagation();
                         const rect = e.currentTarget.getBoundingClientRect();
-                        setColumnFilterPosition({ top: rect.bottom + 4, left: rect.left });
+                        setColumnFilterPosition({ top: (rect.bottom + 4) / ESCALA_PANEL, left: Math.max(8, Math.min(rect.left / ESCALA_PANEL, window.innerWidth / ESCALA_PANEL - 256)) });
                         setOpenColumnFilter(p => p === 'fechaProg' ? null : 'fechaProg');
                       }}
                       aria-label="Filtrar columna Fecha programada"
@@ -2088,7 +2286,7 @@ export default function DespachoTableClient() {
                 </th>
 
                 {/* Técnico */}
-                <th className="py-2.5 px-2.5 relative" style={{ width: '170px' }}>
+                <th className="py-2.5 px-2.5 relative" style={{ width: '140px' }}>
                   <div className="flex items-center gap-1">
                     <span>Técnico</span>
                     <button
@@ -2097,7 +2295,7 @@ export default function DespachoTableClient() {
                       onClick={(e) => {
                         e.stopPropagation();
                         const rect = e.currentTarget.getBoundingClientRect();
-                        setColumnFilterPosition({ top: rect.bottom + 4, left: rect.left });
+                        setColumnFilterPosition({ top: (rect.bottom + 4) / ESCALA_PANEL, left: Math.max(8, Math.min(rect.left / ESCALA_PANEL, window.innerWidth / ESCALA_PANEL - 256)) });
                         setOpenColumnFilter(p => p === 'tecnico' ? null : 'tecnico');
                       }}
                       aria-label="Filtrar columna Técnico"
@@ -2123,7 +2321,7 @@ export default function DespachoTableClient() {
             <tbody className="text-xs text-gray-700">
               {ordenes.length === 0 ? (
                 <tr>
-                  <td colSpan={mostrarAlerta ? 12 : 11} className="p-8 text-center text-gray-500">
+                  <td colSpan={mostrarAlerta ? 15 : 14} className="p-8 text-center text-gray-500">
                     No se encontraron órdenes que coincidan con los filtros.
                   </td>
                 </tr>
@@ -2155,14 +2353,14 @@ export default function DespachoTableClient() {
                         abrirReporte(row);
                       }
                     }}
-                    className={`cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-600 border-b border-[#F1F5F9] transition-colors duration-150 ${!esPosibleDup && row.estado === 'Programada' && !enSmartflex ? 'bg-[#FFFBEB] hover:bg-[#FEF3C7]' : 'hover:bg-[#F8FAFC]'}`}
+                    className={`cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-600 border-b border-[#F1F5F9] transition-colors duration-150 ${!esPosibleDup && porPasar ? 'bg-[#FFFBEB] hover:bg-[#FEF3C7]' : 'hover:bg-[#F8FAFC]'}`}
                     style={{
-                      height: '72px',
+                      height: '50px',
                       background: esPosibleDup ? '#FFF5F5' : selectedOrdenes.includes(row.orden_trabajo) ? '#F0F6FF' : undefined,
-                      boxShadow: esPosibleDup ? 'inset 4px 0 0 #DC2626' : porPasar ? 'inset 4px 0 0 #B45309' : undefined,
+                      boxShadow: esPosibleDup ? 'inset 4px 0 0 #DC2626' : undefined,
                     }}
                   >
-                    <td className="py-2.5 px-2.5">
+                    <td className="py-1.5 px-2.5">
                       <input
                         type="checkbox"
                         className="rounded"
@@ -2172,34 +2370,38 @@ export default function DespachoTableClient() {
                         onChange={(e) => handleSelectOne(row.orden_trabajo, e.target.checked)}
                       />
                     </td>
-                    <td className="py-2.5 px-2.5" style={{ height: '72px' }}>
+                    <td className="py-1.5 px-2.5" style={{ height: '50px' }}>
                       <div className="flex flex-col justify-center h-full">
                         <p className="tabular-nums" style={{ fontSize: '14px', fontWeight: 500, color: '#475569' }}>{row.orden_trabajo}</p>
                       </div>
                     </td>
-                    <td className="py-2.5 px-2.5" style={{ height: '72px' }}>
+                    <td className="py-1.5 px-2.5" style={{ height: '50px' }}>
                       <div className="flex flex-col justify-center h-full">
                         <p style={{ fontSize: '13px', fontWeight: 500, color: '#374151' }}>{row.contrato}</p>
                       </div>
                     </td>
-                    <td className="py-2.5 px-2.5" style={{ height: '72px', wordBreak: 'break-word' }}>
-                      <div className="flex flex-col justify-center h-full gap-0.5">
-                        <p className="flex items-start gap-1" style={{ fontSize: '14px', fontWeight: 600, color: '#0F2A5C' }}>
-                          {row.direccion}
-                        </p>
-                        <p style={{ fontSize: '13px', fontWeight: 400, color: '#64748B' }}>
-                          {[tituloEs(formatBarrio(row.barrio)), tituloEs(String(row.localidad || ''))].filter(t => t && t !== '-').join(' · ')}
-                        </p>
+                    <td className="py-1.5 px-2.5" style={{ height: '50px', maxWidth: 300 }}>
+                      <p className="truncate" title={row.direccion || undefined} style={{ fontSize: '13px', color: '#334155' }}>{row.direccion || '—'}</p>
+                    </td>
+                    <td className="py-1.5 px-2.5" style={{ height: '50px', maxWidth: 170 }}>
+                      {(() => {
+                        const bTxt = tituloEs(formatBarrio(row.barrio)).replace(/^barrio\s+/i, '');
+                        return <p className="truncate" title={bTxt || undefined} style={{ fontSize: '13px', color: '#334155' }}>{bTxt && bTxt !== '-' ? bTxt : '—'}</p>;
+                      })()}
+                    </td>
+                    <td className="py-1.5 px-2.5" style={{ height: '50px', wordBreak: 'break-word' }}>
+                      <div className="flex flex-col justify-center h-full">
+                        <p style={{ fontSize: '13px', color: '#334155' }}>{tituloEs(String(row.localidad || '')) || '—'}</p>
                       </div>
                     </td>
-                    <td className="py-2.5 px-2.5" style={{ height: '72px', color: '#334155' }}>
+                    <td className="py-1.5 px-2.5" style={{ height: '50px', color: '#334155' }}>
                       <div className="flex flex-col justify-center h-full">
                         <p title={row.descripcion_del_trabajo || undefined} style={{ fontSize: 13, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
                           {row.descripcion_del_trabajo ? oracionEs(String(row.descripcion_del_trabajo)) : '-'}
                         </p>
                       </div>
                     </td>
-                    <td className="py-2.5 px-2.5 align-middle">
+                    <td className="py-1.5 px-2.5 align-middle">
                       <span className="inline-flex items-center gap-2 whitespace-nowrap" style={{ fontSize: 14, fontWeight: 500, color: '#0F2A5C' }}>
                         <span
                           aria-hidden="true"
@@ -2207,27 +2409,32 @@ export default function DespachoTableClient() {
                         />
                         {getEstadoBadge(row.estado).label}
                       </span>
-                      {porPasar && (
-                        <p className="mt-1.5">
-                          <span
-                            className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[12px] font-semibold whitespace-nowrap"
-                            style={{ background: '#B45309', color: '#fff' }}
-                            title="Hay comentarios del técnico que aún no registras en Open Smartflex"
-                          >
-                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>
-                            Pendiente en Smartflex{(marca?.pendientes ?? 0) > 1 ? ` · ${marca?.pendientes}` : ''}
-                          </span>
-                        </p>
-                      )}
-                      {enSmartflex && (
-                        <p className="mt-1.5 inline-flex items-center gap-1.5 text-[12px] font-medium whitespace-nowrap" style={{ color: '#475569' }} title="Todos los comentarios del técnico ya están registrados en Open Smartflex">
-                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#15803D" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
-                          Registrado en Smartflex
-                        </p>
+                    </td>
+                    <td className="py-1.5 px-2.5 align-middle">
+                      {porPasar ? (
+                        <span
+                          className="inline-flex items-center gap-2 whitespace-nowrap"
+                          style={{ fontSize: 14, fontWeight: 500, color: '#0F2A5C' }}
+                          title="Hay comentarios del técnico que aún no registras en Open Smartflex"
+                        >
+                          <span aria-hidden="true" style={{ width: 10, height: 10, boxSizing: 'border-box', borderRadius: '50%', flexShrink: 0, border: '2px solid #D97706', background: 'transparent' }} />
+                          Por registrar{(marca?.pendientes ?? 0) > 1 ? ` · ${marca?.pendientes}` : ''}
+                        </span>
+                      ) : enSmartflex ? (
+                        <span
+                          className="inline-flex items-center gap-1.5 whitespace-nowrap"
+                          style={{ fontSize: 14, fontWeight: 500, color: '#15803D' }}
+                          title="Todos los comentarios del técnico ya están registrados en Open Smartflex"
+                        >
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
+                          Registrado
+                        </span>
+                      ) : (
+                        <span className="text-[#CBD5E1]" aria-label="Sin comentarios por registrar">–</span>
                       )}
                     </td>
                     {mostrarAlerta && (
-                    <td className="py-2.5 px-2.5 align-middle">
+                    <td className="py-1.5 px-2.5 align-middle">
                       {row.alerta_orden ? (
                         <div>
                           <span
@@ -2266,32 +2473,31 @@ export default function DespachoTableClient() {
                       )}
                     </td>
                     )}
-                    <td className="py-2.5 px-2.5">
+                    <td className="py-1.5 px-2.5">
                       {(() => {
                         const daysSLA = calcularDiasSLA(row.fecha_asignacion_ot);
                         const slaColor = daysSLA >= 3 ? '#B91C1C' : '#475569';
                         return (
                           <span className="inline-flex items-center gap-2 whitespace-nowrap tabular-nums" style={{ fontSize: 14, fontWeight: 600, color: slaColor }}>
-                            <span aria-hidden="true" style={{ width: 8, height: 8, borderRadius: '50%', flexShrink: 0, background: slaColor }} />
-                            {daysSLA} {daysSLA === 1 ? 'día' : 'días'}
+                            {daysSLA}
                           </span>
                         );
                       })()}
                     </td>
-                    <td className="py-2.5 px-2.5 whitespace-nowrap tabular-nums" style={{ fontSize: 13, color: '#475569' }}>
+                    <td className="py-1.5 px-2.5 whitespace-nowrap tabular-nums" style={{ fontSize: 13, color: '#475569' }}>
                       {formatearFechaPura(row.fecha_asignacion_ot)}
                     </td>
-                    <td className="py-2.5 px-2.5 whitespace-nowrap tabular-nums" style={{ fontSize: 13, color: '#475569' }}>
+                    <td className="py-1.5 px-2.5 whitespace-nowrap tabular-nums" style={{ fontSize: 13, color: '#475569' }}>
                       {formatearFechaPura(row.fecha_programada)}
                     </td>
-                    <td className="py-2.5 px-2.5">
+                    <td className="py-1.5 px-2.5">
                       {tecDisplay ? (
                         <p className="whitespace-nowrap" style={{ fontSize: 13, color: '#334155' }}>{tecDisplay === '—' ? '—' : nombreTitulo(tecDisplay)}</p>
                       ) : (
                         <p className="text-gray-400 italic">Sin asignar</p>
                       )}
                     </td>
-                    <td className="py-2.5 px-2.5 text-center">
+                    <td className="py-1.5 px-2.5 text-center">
                       <button
                         onClick={(e) => {
                           if (openMenuId === row.orden_trabajo) {
@@ -2300,13 +2506,13 @@ export default function DespachoTableClient() {
                           } else {
                             const rect = e.currentTarget.getBoundingClientRect();
                             const alturaMenuEstimada = 100;
-                            const espacioAbajo = window.innerHeight - rect.bottom;
+                            const espacioAbajo = (window.innerHeight - rect.bottom) / ESCALA_PANEL;
                             const top = espacioAbajo < alturaMenuEstimada
-                              ? rect.top + window.scrollY - alturaMenuEstimada - 4
-                              : rect.bottom + window.scrollY + 4;
+                              ? (rect.top + window.scrollY) / ESCALA_PANEL - alturaMenuEstimada - 4
+                              : (rect.bottom + window.scrollY) / ESCALA_PANEL + 4;
                             setMenuPosition({
                               top,
-                              left: rect.right + window.scrollX - 224,
+                              left: (rect.right + window.scrollX) / ESCALA_PANEL - 224,
                             });
                             setOpenMenuId(row.orden_trabajo);
                           }
@@ -2349,7 +2555,7 @@ export default function DespachoTableClient() {
                   </tr>
                   {esPosibleDup && (
                     <tr className="border-b border-[#F1F5F9]" style={{ background: '#FFF5F5', boxShadow: 'inset 3px 0 0 #DC2626' }}>
-                      <td colSpan={mostrarAlerta ? 12 : 11} style={{ padding: '0 20px 14px 56px' }}>
+                      <td colSpan={mostrarAlerta ? 15 : 14} style={{ padding: '0 20px 14px 56px' }}>
                         <div className="flex flex-wrap items-center gap-3">
                           <p className="mr-auto text-[13px] leading-relaxed text-[#7F1D1D]" style={{ maxWidth: 760 }}>
                             Parece repetir la orden <b>#{relDup}</b>, gestionada hace 2 a 3 semanas en el mismo contrato. Tipo 12137 y la observación dice «enmallamiento».
@@ -2357,7 +2563,7 @@ export default function DespachoTableClient() {
                           <button
                             type="button"
                             onClick={() => marcarNoDuplicada(row)}
-                            className="min-h-[44px] px-4 rounded-lg border border-[#CBD5E1] bg-white text-sm font-medium text-[#0F2A5C] hover:bg-gray-50"
+                            className="min-h-[32px] px-3 rounded-lg border border-[#CBD5E1] bg-white text-[13px] font-medium text-[#0F2A5C] hover:bg-gray-50"
                           >
                             No es duplicada
                           </button>
@@ -2382,8 +2588,8 @@ export default function DespachoTableClient() {
 
         {/* ── Pie de la lista ── */}
         {totalCount > 0 && (
-          <div ref={footerRef} className="flex flex-wrap items-center justify-between gap-3 pt-4 mt-4 border-t border-gray-100">
-            <p className="text-sm text-gray-500" aria-live="polite">
+          <div ref={footerRef} className="flex flex-wrap items-center justify-between gap-3 pt-2 mt-2 border-t border-gray-100">
+            <p className="text-[13px] text-gray-500" aria-live="polite">
               Mostrando <span className="font-medium tabular-nums text-gray-700">{ordenes.length}</span> de{' '}
               <span className="font-medium tabular-nums text-gray-700">{totalCount}</span> órdenes
               {selectedOrdenes.length > 0 && (
@@ -2396,8 +2602,8 @@ export default function DespachoTableClient() {
             {Object.keys(marcasSmartflex).length > 0 && (
               <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-[12px] text-slate-600">
                 <span className="inline-flex items-center gap-2">
-                  <span className="inline-flex items-center rounded-full px-2 py-0.5 font-semibold text-white" style={{ background: '#B45309' }}>Pendiente en Smartflex</span>
-                  falta registrar el comentario del técnico
+                  <span aria-hidden="true" style={{ width: 10, height: 10, boxSizing: 'border-box', borderRadius: '50%', flexShrink: 0, border: '2px solid #D97706', background: 'transparent' }} />
+                  <span><b className="font-semibold text-[#0F2A5C]">Por registrar:</b> falta registrar el comentario del técnico</span>
                 </span>
                 <span className="inline-flex items-center gap-1.5">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#15803D" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
@@ -2411,7 +2617,7 @@ export default function DespachoTableClient() {
                   type="button"
                   onClick={() => setLimite(l => Math.min(l + LOTE, MAX_FILAS))}
                   disabled={loadingOrdenes}
-                  className="min-h-[44px] px-4 rounded-lg border border-[#CBD5E1] bg-white text-sm font-medium text-[#0F2A5C] hover:bg-gray-50 disabled:opacity-50"
+                  className="min-h-[32px] px-3 rounded-lg border border-[#CBD5E1] bg-white text-[13px] font-medium text-[#0F2A5C] hover:bg-gray-50 disabled:opacity-50"
                 >
                   {loadingOrdenes ? 'Cargando…' : `Cargar ${Math.min(LOTE, totalCount - ordenes.length)} más`}
                 </button>
@@ -2420,7 +2626,7 @@ export default function DespachoTableClient() {
                 <button
                   type="button"
                   onClick={volverArriba}
-                  className="min-h-[44px] px-4 rounded-lg border border-transparent bg-transparent text-sm font-medium text-[#64748B] hover:text-[#0F2A5C]"
+                  className="min-h-[32px] px-3 rounded-lg border border-transparent bg-transparent text-[13px] font-medium text-[#64748B] hover:text-[#0F2A5C]"
                 >
                   ↑ Volver arriba
                 </button>
@@ -2491,7 +2697,7 @@ export default function DespachoTableClient() {
       {/* Panel flotante de asignación masiva */}
       {selectedOrdenes.length > 0 && <div style={{ height: 96 }} aria-hidden="true" />}
       {selectedOrdenes.length > 0 && (
-        <div className="fixed bottom-0 left-64 right-0 z-10 px-6 pb-4 pointer-events-none">
+        <div className="fixed bottom-0 left-0 right-0 z-10 px-6 pb-4 pointer-events-none">
           <div
             role="region"
             aria-label="Acciones sobre las órdenes seleccionadas"
@@ -2607,10 +2813,24 @@ export default function DespachoTableClient() {
                 </h2>
                 {String(reporteOrden.solicitud ?? '').trim() !== '' && (
                   <span style={{ fontSize: '13px', color: '#64748B', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
-                    Solicitud <span style={{ fontWeight: 600, color: '#0F2A5C' }}>{String(reporteOrden.solicitud).trim()}</span>
+                    Solicitud <span style={{ fontWeight: 600, color: '#0F2A5C' }}>{String(reporteOrden.solicitud).split(/\s+-\s+/)[0].trim()}</span>
                   </span>
                 )}
               </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexShrink: 0 }}>
+                {(() => {
+                  const est = String(reporteOrden.estado || '');
+                  const tono = est === 'Efectiva' ? { bg: '#F0FDF4', fg: '#15803D', dot: '#16A34A' }
+                    : est === 'Cancelada' ? { bg: '#FEF2F2', fg: '#B91C1C', dot: '#DC2626' }
+                    : est === 'Programada' ? { bg: '#FFFBEB', fg: '#B45309', dot: '#D97706' }
+                    : { bg: '#EFF6FF', fg: '#1D4ED8', dot: '#2563EB' };
+                  return (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, height: 32, padding: '0 12px', borderRadius: 999, background: tono.bg, color: tono.fg, fontSize: 13, fontWeight: 600 }}>
+                      <span aria-hidden="true" style={{ width: 8, height: 8, borderRadius: '50%', background: tono.dot }} />
+                      {est || '—'}
+                    </span>
+                  );
+                })()}
               <button
                 onClick={closeReporte}
                 aria-label="Cerrar reporte de la orden"
@@ -2623,98 +2843,45 @@ export default function DespachoTableClient() {
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
                 </svg>
               </button>
+              </div>
             </div>
 
             {/* ── Cuerpo scrollable ── */}
             <div className="flex-1 overflow-y-auto" style={{ padding: '20px 24px' }}>
-              {/* ── Resumen de la orden (una sola superficie) ── */}
+              {/* ── Resumen de la orden + Datos de la solicitud (dos columnas) ── */}
               {(() => {
                 const dias = calcularDiasSLA(reporteOrden.fecha_asignacion_ot);
                 const colorSla = dias >= 3 ? '#DC2626' : dias === 2 ? '#EA580C' : '#16A34A';
-                const colorEstado =
-                  reporteOrden.estado === 'Programada' ? '#D97706'
-                  : reporteOrden.estado === 'Efectiva' ? '#16A34A'
-                  : reporteOrden.estado === 'Cancelada' ? '#DC2626'
-                  : '#2563EB';
                 const esProgramada = reporteOrden.estado === 'Programada';
-                const nombreUsuario = String(reporteOrden.nombre_usuario ?? '').trim();
+                const nombreUsuario = tituloEs(String(reporteOrden.nombre_usuario ?? '').trim());
                 const tecnico = getTecnicoNombre(reporteOrden.id_tecnico_asignado as string) || 'Sin asignar';
-
-                const etiqueta: React.CSSProperties = { fontSize: '12px', color: '#64748B', margin: '0 0 3px' };
-                const valor: React.CSSProperties = { fontSize: '15px', fontWeight: 600, color: '#0F2A5C', margin: 0, lineHeight: 1.4, fontVariantNumeric: 'tabular-nums' };
-                const fila: React.CSSProperties = { padding: '14px 20px', borderTop: '1px solid #E3E9F4' };
-                const punto = (c: string) => (
-                  <span aria-hidden="true" style={{ display: 'inline-block', width: 8, height: 8, borderRadius: '50%', background: c, marginRight: 8 }} />
-                );
-
+                const barrioTxt = tituloEs(formatBarrio(reporteOrden.barrio)).replace(/\(([a-záéíóúñü])/g, (_m, c: string) => `(${c.toUpperCase()}`);
+                const localidadTxt = tituloEs(String(reporteOrden.localidad ?? '').trim());
+                const lugarTxt = [barrioTxt ? `Barrio ${barrioTxt}` : '', localidadTxt && !barrioTxt.toLowerCase().includes(localidadTxt.toLowerCase()) ? localidadTxt : ''].filter(Boolean).join(' · ');
+                const solicitudTxt = String(reporteOrden.solicitud ?? '').trim();
+                const tipoSolicitud = /\s-\s/.test(solicitudTxt) ? tituloEs(solicitudTxt.split(/\s+-\s+/).slice(1).join(' - ')) : '';
+                const campos = [
+                  { label: 'Tipo de solicitud', valor: tipoSolicitud },
+                  { label: 'Actividad', valor: limpiarCodigoTitulo(reporteOrden.actividad) },
+                  { label: 'Teléfono', valor: reporteOrden.telefono },
+                  { label: 'Categoría', valor: limpiarCodigoTitulo(reporteOrden.categoria) },
+                  { label: 'Tipo de inmueble', valor: limpiarCodigoTitulo(reporteOrden.tipo_inmueble) },
+                  { label: 'N.º de medidor', valor: reporteOrden.numero_medidor },
+                  { label: 'Marca del medidor', valor: limpiarCodigoTitulo(reporteOrden.marca_medidor) },
+                  { label: 'Estado del producto', valor: limpiarCodigoTitulo(reporteOrden.estado_producto) },
+                  { label: 'Fecha y hora acordada', valor: formatoFechaHoraAcordada(reporteOrden.hora_acordada) },
+                  { label: 'Unidad operativa', valor: limpiarCodigoTitulo(reporteOrden.unidad_operativa) },
+                  { label: 'Plan comercial', valor: limpiarCodigoTitulo(reporteOrden.plan_comercial) },
+                ].filter((c) => String(c.valor ?? '').trim() !== '');
+                const observacion = String(reporteOrden.observacion_solicitud ?? '').trim();
+                const tarjeta: React.CSSProperties = { background: '#fff', border: '1px solid #E3E9F4', borderRadius: 12, padding: '16px 20px' };
+                const etiqueta: React.CSSProperties = { fontSize: 12, color: '#64748B', margin: '0 0 3px' };
+                const valor: React.CSSProperties = { fontSize: 15, fontWeight: 600, color: '#0F2A5C', margin: 0, lineHeight: 1.4, overflowWrap: 'anywhere', fontVariantNumeric: 'tabular-nums' };
+                const h2s: React.CSSProperties = { margin: '0 0 14px', fontSize: 14, fontWeight: 600, color: '#0F2A5C' };
+                const dosCol: React.CSSProperties = { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '14px 20px' };
                 return (
-                  <div style={{ background: '#fff', border: '1px solid #E3E9F4', borderRadius: '12px', marginBottom: '14px', overflow: 'hidden' }}>
-                    {/* Fila 1: datos cortos (nunca se parten) */}
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '16px 24px', padding: '16px 20px' }}>
-                      <div>
-                        <p style={etiqueta}>Contrato</p>
-                        <p style={valor}>{reporteOrden.contrato || '—'}</p>
-                      </div>
-                      <div>
-                        <p style={etiqueta}>SLA</p>
-                        <p style={valor}>{punto(colorSla)}{dias} {dias === 1 ? 'día' : 'días'}</p>
-                      </div>
-                      <div>
-                        <p style={etiqueta}>Fecha de creación</p>
-                        <p style={{ ...valor, whiteSpace: 'nowrap' }}>
-                          {reporteOrden.fecha_asignacion_ot
-                            ? new Date(reporteOrden.fecha_asignacion_ot).toLocaleDateString('es-CO', { timeZone: 'America/Bogota' })
-                            : '—'}
-                        </p>
-                      </div>
-                      <div>
-                        <p style={etiqueta}>Estado</p>
-                        <p style={valor}>{punto(colorEstado)}{reporteOrden.estado}</p>
-                      </div>
-                      {esProgramada && (
-                        <div>
-                          <p style={etiqueta}>Fecha programada</p>
-                          <p style={{ ...valor, color: '#B45309', whiteSpace: 'nowrap' }}>{formatearFechaPura(reporteOrden.fecha_programada)}</p>
-                        </div>
-                      )}
-                      <div style={{ minWidth: 0 }}>
-                        <p style={etiqueta}>Técnico asignado</p>
-                        <p style={{ ...valor, overflowWrap: 'anywhere' }}>{tecnico}</p>
-                      </div>
-                    </div>
-
-                    {/* Fila 2: Dirección a todo el ancho (la única que puede crecer) */}
-                    <div style={fila}>
-                      <p style={etiqueta}>Dirección</p>
-                      <p style={{ ...valor, overflowWrap: 'anywhere' }}>{reporteOrden.direccion || '—'}</p>
-                      {(reporteOrden.barrio || reporteOrden.localidad) && (
-                        <p style={{ fontSize: '13px', color: '#64748B', margin: '2px 0 0', overflowWrap: 'anywhere' }}>
-                          {reporteOrden.barrio ? `Barrio ${formatBarrio(reporteOrden.barrio)}` : ''}{reporteOrden.barrio && reporteOrden.localidad ? ' · ' : ''}{reporteOrden.localidad || ''}
-                        </p>
-                      )}
-                    </div>
-
-                    {/* Fila 3: Nombre de usuario (solo si existe) */}
-                    {nombreUsuario && (
-                      <div style={fila}>
-                        <p style={etiqueta}>Nombre de usuario</p>
-                        <p style={{ ...valor, overflowWrap: 'anywhere' }}>{nombreUsuario}</p>
-                      </div>
-                    )}
-
-                    {/* Fila 4: Descripción del trabajo */}
-                    <div style={fila}>
-                      <p style={etiqueta}>Descripción del trabajo</p>
-                      <p style={{ fontSize: '14px', fontWeight: 500, color: '#24324A', margin: 0, lineHeight: 1.5, overflowWrap: 'anywhere' }}>
-                        {String(reporteOrden.descripcion_del_trabajo || '—')}
-                      </p>
-                    </div>
-                  </div>
-                );
-              })()}
-
-              {/* ── Aviso de orden doble / posible duplicada ── */}
-              {reporteOrden.alerta_orden ? (
+                  <>
+                    {reporteOrden.alerta_orden ? (
                 <div
                   style={{
                     marginBottom: '12px', padding: '14px 16px', borderRadius: '14px',
@@ -2744,46 +2911,80 @@ export default function DespachoTableClient() {
                   )}
                 </div>
               ) : null}
-
-              {/* ── Datos de la solicitud (solo los que tienen valor) ── */}
-              {(() => {
-                const campos = [
-                  { label: 'Actividad', valor: reporteOrden.actividad },
-                  { label: 'Teléfono', valor: reporteOrden.telefono },
-                  { label: 'Categoría', valor: reporteOrden.categoria },
-                  { label: 'Tipo de inmueble', valor: reporteOrden.tipo_inmueble },
-                  { label: 'Estado del producto', valor: reporteOrden.estado_producto },
-                  { label: 'Medidor', valor: reporteOrden.numero_medidor },
-                  { label: 'Marca del medidor', valor: reporteOrden.marca_medidor },
-                  { label: 'Hora acordada', valor: reporteOrden.hora_acordada },
-                  { label: 'Unidad operativa', valor: reporteOrden.unidad_operativa },
-                  { label: 'Plan comercial', valor: reporteOrden.plan_comercial },
-                ].filter(c => String(c.valor ?? '').trim() !== '');
-                const observacion = String(reporteOrden.observacion_solicitud ?? '').trim();
-                if (campos.length === 0 && !observacion) return null;
-                return (
-                  <div style={{ background: '#fff', border: '1px solid #E3E9F4', borderRadius: '12px', padding: '16px 20px', marginBottom: '14px' }}>
-                    <h2 style={{ fontSize: '14px', fontWeight: 600, color: '#0F2A5C', margin: '0 0 12px' }}>Datos de la solicitud</h2>
-                    {campos.length > 0 && (
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: '14px 28px', marginBottom: observacion ? '16px' : 0 }}>
-                        {campos.map(c => (
-                          <div key={c.label} style={{ minWidth: 0 }}>
-                            <p style={{ fontSize: '12px', color: '#64748B', margin: '0 0 2px' }}>{c.label}</p>
-                            <p style={{ fontSize: '14px', fontWeight: 500, color: '#0F2A5C', margin: 0, lineHeight: 1.4, overflowWrap: 'anywhere', fontVariantNumeric: 'tabular-nums' }}>{String(c.valor)}</p>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(380px, 1fr))', gap: 16, alignItems: 'start', marginBottom: 14 }}>
+                      <section aria-labelledby="despacho-resumen" style={tarjeta}>
+                        <h2 id="despacho-resumen" style={h2s}>Resumen de la orden</h2>
+                        <div style={dosCol}>
+                          <div style={{ minWidth: 0 }}><p style={etiqueta}>Contrato</p><p style={valor}>{reporteOrden.contrato || '—'}</p></div>
+                          <div style={{ minWidth: 0 }}>
+                            <p style={etiqueta}>SLA</p>
+                            <p style={valor}><span aria-hidden="true" style={{ display: 'inline-block', width: 8, height: 8, borderRadius: '50%', background: colorSla, marginRight: 8 }} />{dias} {dias === 1 ? 'día' : 'días'}</p>
                           </div>
-                        ))}
-                      </div>
-                    )}
-                    {observacion && (
-                      <div>
-                        <p style={{ fontSize: '12px', color: '#64748B', margin: '0 0 6px' }}>Observación de la solicitud</p>
-                        <p style={{ fontSize: '14px', color: '#24324A', margin: 0, lineHeight: 1.55, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', borderLeft: '2px solid #CBD5E1', paddingLeft: '12px' }}>{observacion}</p>
-                      </div>
-                    )}
-                  </div>
+                          <div style={{ minWidth: 0 }}>
+                            <p style={etiqueta}>Fecha de creación</p>
+                            <p style={{ ...valor, whiteSpace: 'nowrap' }}>{reporteOrden.fecha_asignacion_ot ? new Date(reporteOrden.fecha_asignacion_ot).toLocaleDateString('es-CO', { timeZone: 'America/Bogota' }) : '—'}</p>
+                          </div>
+                          {esProgramada && (
+                            <div style={{ minWidth: 0 }}>
+                              <p style={etiqueta}>Fecha programada</p>
+                              <p style={{ ...valor, color: '#B45309', whiteSpace: 'nowrap' }}>{formatearFechaPura(reporteOrden.fecha_programada)}</p>
+                            </div>
+                          )}
+                          <div style={{ minWidth: 0 }}><p style={etiqueta}>Técnico asignado</p><p style={valor}>{tecnico}</p></div>
+                          <div style={{ minWidth: 0 }}>
+                            <p style={etiqueta}>Asignada por</p>
+                            <p style={{ ...valor, color: reporteOrden.asignado_por ? undefined : '#94A3B8' }}>{reporteOrden.asignado_por ? nombreAsignador(String(reporteOrden.asignado_por)) : 'Sin registro'}</p>
+                          </div>
+                          <div style={{ minWidth: 0 }}>
+                            <p style={etiqueta}>Fecha de asignación al técnico</p>
+                            <p style={{ ...valor, whiteSpace: 'nowrap', color: reporteOrden.asignado_en ? undefined : '#94A3B8' }}>{reporteOrden.asignado_en ? formatoFechaHora(String(reporteOrden.asignado_en)) : 'Sin registro'}</p>
+                          </div>
+                          <div style={{ gridColumn: 'span 2', paddingTop: 14, borderTop: '1px solid #E3E9F4', minWidth: 0 }}>
+                            <p style={etiqueta}>Dirección</p>
+                            <p style={valor}>{reporteOrden.direccion || '—'}</p>
+                            {lugarTxt && <p style={{ fontSize: 13, color: '#64748B', margin: '2px 0 0', overflowWrap: 'anywhere' }}>{lugarTxt}</p>}
+                          </div>
+                          {nombreUsuario && (
+                            <div style={{ gridColumn: 'span 2', minWidth: 0 }}><p style={etiqueta}>Nombre de usuario</p><p style={valor}>{nombreUsuario}</p></div>
+                          )}
+                          <div style={{ gridColumn: 'span 2', minWidth: 0 }}>
+                            <p style={etiqueta}>Descripción del trabajo</p>
+                            <p style={{ fontSize: 14, fontWeight: 500, color: '#24324A', margin: 0, lineHeight: 1.5, overflowWrap: 'anywhere' }}>{reporteOrden.descripcion_del_trabajo ? limpiarCodigoTitulo(String(reporteOrden.descripcion_del_trabajo)) : '—'}</p>
+                          </div>
+                        </div>
+                      </section>
+
+                      {campos.length > 0 && (
+                        <section aria-labelledby="despacho-solicitud" style={tarjeta}>
+                          <h2 id="despacho-solicitud" style={h2s}>Datos de la solicitud</h2>
+                          <div style={dosCol}>
+                            {campos.map((c) => (
+                              <div key={c.label} style={{ minWidth: 0 }}>
+                                <p style={etiqueta}>{c.label}</p>
+                                <p style={{ fontSize: 14, fontWeight: 500, color: '#0F2A5C', margin: 0, lineHeight: 1.4, overflowWrap: 'anywhere', fontVariantNumeric: 'tabular-nums' }}>{String(c.valor)}</p>
+                              </div>
+                            ))}
+                          </div>
+                        </section>
+                      )}
+
+                      {observacion && (
+                        <section aria-labelledby="despacho-observacion" style={{ ...tarjeta, gridColumn: '1 / -1' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 10 }}>
+                            <h2 id="despacho-observacion" style={{ ...h2s, margin: 0 }}>Observación de la solicitud</h2>
+                            {observacion.length > 260 && (
+                              <button type="button" onClick={() => setObsAbierta((v) => !v)} aria-expanded={obsAbierta} style={{ minHeight: 44, padding: '0 8px', border: 0, background: 'transparent', color: '#1D4ED8', fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>
+                                {obsAbierta ? 'Ver menos' : 'Ver todo'}
+                              </button>
+                            )}
+                          </div>
+                          <p style={{ margin: 0, fontSize: 14, color: '#24324A', lineHeight: 1.6, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', borderLeft: '2px solid #CBD5E1', paddingLeft: 12, ...(obsAbierta || observacion.length <= 260 ? {} : { display: '-webkit-box', WebkitLineClamp: 4, WebkitBoxOrient: 'vertical' as const, overflow: 'hidden' }) }}>{observacion}</p>
+                        </section>
+                      )}
+                    </div>
+                  </>
                 );
               })()}
-
 
               {/* ── Ítems ejecutados (solo para órdenes Efectiva con ítems) ── */}
               {reporteOrden.estado === 'Efectiva' && (cargandoItems || itemsReporte.length > 0) && (
@@ -2943,7 +3144,7 @@ export default function DespachoTableClient() {
                   return nPend > 0 ? (
                     <div role="status" style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '12px 14px', margin: '0 0 12px', borderRadius: 12, background: '#FFFBEB', border: '1px solid #F3D9A4', color: '#7A3E06', fontSize: 13, lineHeight: 1.4 }}>
                       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#B45309" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true" style={{ flexShrink: 0 }}><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>
-                      <span><b style={{ fontWeight: 600 }}>{nPend === 1 ? '1 comentario pendiente' : `${nPend} comentarios pendientes`} en Smartflex.</b> Cópialo, pégalo en Open Smartflex y luego márcalo como registrado.</span>
+                      <span><b style={{ fontWeight: 600 }}>{nPend === 1 ? '1 comentario pendiente' : `${nPend} comentarios pendientes`} en Smartflex.</b></span>
                     </div>
                   ) : null;
                 })()}
@@ -3302,7 +3503,7 @@ export default function DespachoTableClient() {
                     borderRadius: '12px', border: '1px dashed #D1D5DB',
                   }}>
                     <p style={{ fontSize: '14px', color: '#9CA3AF', margin: 0 }}>
-                      Seleccione un estado para mostrar los campos correspondientes
+                      Elige un estado para completar los campos y guardar la actualización
                     </p>
                   </div>
                 ) : (
@@ -3465,11 +3666,6 @@ export default function DespachoTableClient() {
               flexShrink: 0, borderTop: '1px solid #E5E7EB', padding: '14px 24px',
               background: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '10px',
             }}>
-              {!nuevoEstado && !isGuardando && (
-                <p style={{ margin: '0 auto 0 0', fontSize: '13px', color: '#64748B' }}>
-                  Selecciona un estado para poder guardar la actualización.
-                </p>
-              )}
               <button
                 onClick={closeReporte}
                 style={{
