@@ -5,6 +5,7 @@ import { usePathname, useRouter } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
 import { useArea } from '@/components/AreaProvider';
 import { useAuth } from '@/contexts/AuthContext';
+import { EVENTO_CHAT_NO_LEIDOS, EVENTO_CHAT_ABRIR } from '@/components/ChatInterno';
 import { avisarCambioSmartflex, marcarSmartflex, pedirAbrirOrden, EVENTO_SMARTFLEX } from '@/lib/smartflex';
 
 type ItemSmartflex = {
@@ -66,7 +67,17 @@ export default function NotificationsBell() {
   const dropdownRef = useRef<HTMLDivElement>(null);
 
   const noVistas = pendientes.filter((p) => !p.visto).length;
-  const totalBadge = unreadCount + noVistas;
+  // Mensajes sin leer del chat interno (los avisa ChatInterno por evento)
+  const [chatNoLeidos, setChatNoLeidos] = useState(0);
+  useEffect(() => {
+    const alCambiar = (e: Event) => setChatNoLeidos(Number((e as CustomEvent).detail) || 0);
+    // Valor que el chat dejó guardado antes de que la campanita estuviera montada
+    setChatNoLeidos(Number((window as unknown as { __hlgasChatNoLeidos?: number }).__hlgasChatNoLeidos) || 0);
+    window.addEventListener(EVENTO_CHAT_NO_LEIDOS, alCambiar);
+    return () => window.removeEventListener(EVENTO_CHAT_NO_LEIDOS, alCambiar);
+  }, []);
+
+  const totalBadge = unreadCount + noVistas + chatNoLeidos;
 
   const cargarPendientes = useCallback(async () => {
     const { data, error } = await supabase.rpc('smartflex_bandeja', { p_area: area });
@@ -245,6 +256,18 @@ export default function NotificationsBell() {
               </button>
             )}
           </div>
+
+          {chatNoLeidos > 0 && (
+            <button
+              type="button"
+              onClick={() => { setShowNotifications(false); window.dispatchEvent(new Event(EVENTO_CHAT_ABRIR)); }}
+              className="w-full flex items-center gap-3 px-[18px] min-h-[48px] text-left border-t border-[#E3E9F4] bg-[#EEF3FF] hover:bg-[#E3ECFF] text-[13px] font-medium text-[#0F2A5C]"
+            >
+              <span aria-hidden="true" className="w-2 h-2 rounded-full bg-[#1D4ED8] shrink-0" />
+              <span className="flex-1">Chat interno: {chatNoLeidos} {chatNoLeidos === 1 ? 'mensaje sin leer' : 'mensajes sin leer'}</span>
+              <span className="text-[#1D4ED8]">Abrir</span>
+            </button>
+          )}
 
           <div className="flex gap-1 px-2.5 border-b border-[#E3E9F4]" role="tablist" aria-label="Tipo de notificación">
             <button

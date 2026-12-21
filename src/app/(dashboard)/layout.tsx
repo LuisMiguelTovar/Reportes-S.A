@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { useAuth } from '@/contexts/AuthContext';
 import TopNav from '@/components/TopNav';
 import AreaProvider from '@/components/AreaProvider';
+import ChatInterno from '@/components/ChatInterno';
 
 export default function DashboardLayout({
   children,
@@ -51,6 +52,7 @@ export default function DashboardLayout({
     <AreaProvider>
       <div className="flex flex-col h-full">
         <TopNav />
+        <ChatInterno />
         <main className="flex-1 min-h-0 overflow-y-auto bg-[#F8FAFC] text-slate-800">
           <div className="px-6 py-4">
             {children}
