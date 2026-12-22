@@ -273,10 +273,10 @@ const mapHtmlFieldsToOrden = (fields: Record<string, string>) => {
 
 // ─── Filtro de órdenes dobles (solo flujo HTML) ──────────────────────
 const COL_FECHA_CIERRE = 'fecha_cierre'; // columna donde se guarda la fecha de cierre (verificar con grep)
-const COLUMNAS_FILTRO_DOBLE: string = `orden_trabajo, contrato, estado, area, ${COL_FECHA_CIERRE}`;
+const COLUMNAS_FILTRO_DOBLE: string = `orden_trabajo, contrato, estado, area, descripcion_del_trabajo, observacion_solicitud, id_tecnico_asignado, ${COL_FECHA_CIERRE}`;
 const TIPO_TRABAJO_ESPECIAL = '12137';
 const PALABRA_CLAVE_ESPECIAL = 'enmallamiento';
-const VENTANA_MIN_DIAS = 14; // 2 semanas
+const VENTANA_MIN_DIAS = 0; // sin mínimo: una orden efectiva reciente del mismo contrato también cuenta
 const VENTANA_MAX_DIAS = 21; // 3 semanas
 
 /** Área que el trigger de la base asignará según la Unidad Operativa
@@ -288,6 +288,39 @@ const areaDeUnidad = (unidad: unknown): string => {
   if (codigo === '5212' || codigo === '5213') return 'RI';
   return 'SIN';
 };
+
+// ─── Resultado de la carga del HTML ──────────────────────────────────
+interface AlertaCarga {
+  tipo: 'POSIBLE_DUPLICADA' | 'DOBLE';
+  orden: string;
+  contrato: string;
+  relacionada: string;
+  relEstado: string;
+  relCierre: string | null;
+  relTipoTrabajo: string;
+  relObservacion: string;
+  relTecnico: string;
+  relComentario: string;
+}
+
+interface ResultadoCarga {
+  nombreArchivo: string;
+  nuevas: number;
+  existian: number;
+  otraArea: number;
+  alertas: AlertaCarga[];
+}
+
+/** "hoy", "hace 1 día", "hace 7 días" (hora de Bogotá). */
+const haceDias = (iso: string | null) => {
+  if (!iso) return '';
+  const t = new Date(iso).getTime();
+  if (isNaN(t)) return '';
+  const dia = (x: number) => new Date(x).toLocaleDateString('en-CA', { timeZone: 'America/Bogota' });
+  const n = Math.round((new Date(dia(Date.now())).getTime() - new Date(dia(t)).getTime()) / 86400000);
+  return n <= 0 ? 'hoy' : n === 1 ? 'hace 1 día' : `hace ${n} días`;
+};
+const corto = (t: string, n = 170) => (t.length > n ? `${t.slice(0, n).trim()}…` : t);
 
 // ─── Depuración del HTML para imprimir ───────────────────────────────
 
@@ -440,6 +473,8 @@ export default function UploadExcelButton({ onUploadSuccess }: UploadExcelButton
   const inputRef = useRef<HTMLInputElement>(null);
   const router = useRouter();
   const [depuracion, setDepuracion] = useState<Depuracion | null>(null);
+  const [resultado, setResultado] = useState<ResultadoCarga | null>(null);
+  const cerrarVentana = () => { setDepuracion(null); setResultado(null); };
 
   const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -500,8 +535,9 @@ export default function UploadExcelButton({ onUploadSuccess }: UploadExcelButton
         // ─── Filtro de órdenes dobles: mismo contrato (y misma área), otro número de orden ───
         const resumenDobles: string[] = [];
         const resumenPosibles: string[] = [];
+        const alertasCarga: AlertaCarga[] = [];
         {
-          type PrevOrden = { orden_trabajo: string; area: string; estado: string; cierre: string | null };
+          type PrevOrden = { orden_trabajo: string; area: string; estado: string; cierre: string | null; tipo?: string; obs?: string; tecnicoId?: string };
           const porContrato = new Map<string, PrevOrden[]>();
 
           // 1) Órdenes que la app ya tiene con esos contratos (abiertas y cerradas)
@@ -523,6 +559,9 @@ export default function UploadExcelButton({ onUploadSuccess }: UploadExcelButton
                 area: String(r.area || ''),
                 estado: String(r.estado || ''),
                 cierre: r[COL_FECHA_CIERRE] ? String(r[COL_FECHA_CIERRE]) : null,
+                tipo: String(r.descripcion_del_trabajo || ''),
+                obs: String(r.observacion_solicitud || ''),
+                tecnicoId: r.id_tecnico_asignado ? String(r.id_tecnico_asignado) : undefined,
               });
               porContrato.set(c, lista);
             }
@@ -549,7 +588,7 @@ export default function UploadExcelButton({ onUploadSuccess }: UploadExcelButton
                 o.orden_relacionada = viva.orden_trabajo;
               }
 
-              // Caso especial: tipo de trabajo 12137 + "enmallamiento" + orden cerrada hace 2-3 semanas
+              // Caso especial: tipo de trabajo 12137 + "enmallamiento" + orden efectiva cerrada en las últimas 3 semanas
               const codigoTipo = (String(o.descripcion_del_trabajo || '').match(/^\s*(\d+)/) || [])[1] || '';
               const dice = normalizarTexto(String(o.observacion_solicitud || '')).includes(PALABRA_CLAVE_ESPECIAL);
               if (codigoTipo === TIPO_TRABAJO_ESPECIAL && dice) {
@@ -566,6 +605,21 @@ export default function UploadExcelButton({ onUploadSuccess }: UploadExcelButton
                 }
               }
 
+              if (o.alerta_orden === 'POSIBLE_DUPLICADA' || o.alerta_orden === 'DOBLE') {
+                const rel = previas.find(p => p.orden_trabajo === String(o.orden_relacionada));
+                alertasCarga.push({
+                  tipo: o.alerta_orden as 'POSIBLE_DUPLICADA' | 'DOBLE',
+                  orden: numero,
+                  contrato,
+                  relacionada: String(o.orden_relacionada || ''),
+                  relEstado: rel?.estado || '',
+                  relCierre: rel?.cierre || null,
+                  relTipoTrabajo: rel?.tipo || '',
+                  relObservacion: (rel?.obs || '').replace(/\s+/g, ' ').trim(),
+                  relTecnico: rel?.tecnicoId || '',
+                  relComentario: '',
+                });
+              }
               if (o.alerta_orden === 'POSIBLE_DUPLICADA') {
                 resumenPosibles.push(`${numero} (contrato ${contrato}, cerrada la ${o.orden_relacionada})`);
               } else if (o.alerta_orden === 'DOBLE') {
@@ -604,26 +658,45 @@ export default function UploadExcelButton({ onUploadSuccess }: UploadExcelButton
           }
         }
 
-        const protegidasCount = formattedData.length - insertadasCount;
-        let message = `HTML: ${insertadasCount} nuevas insertadas, ${protegidasCount} ya existían (protegidas).`;
-        if (otraAreaCount > 0) {
-          message += ` · ${otraAreaCount} de otra área (cambia de área en el menú para verlas)`;
+        // Contexto de las alertas: quién cerró la orden anterior y qué dijo (no bloquea la carga si falla)
+        try {
+          const rels = Array.from(new Set(alertasCarga.map(a => a.relacionada).filter(Boolean)));
+          if (rels.length > 0) {
+            const { data: hist } = await supabase
+              .from('historial_ordenes')
+              .select('orden_trabajo, estado, comentario, fecha, usuario')
+              .in('orden_trabajo', rels)
+              .in('estado', ['Efectiva', 'Cancelada', 'Incumplida'])
+              .order('fecha', { ascending: false });
+            const ultimo = new Map<string, { comentario: string; usuario: string }>();
+            for (const h of (hist || []) as { orden_trabajo: string; comentario: string | null; usuario: string | null }[]) {
+              if (!ultimo.has(h.orden_trabajo)) ultimo.set(h.orden_trabajo, { comentario: String(h.comentario || '').trim(), usuario: String(h.usuario || '') });
+            }
+            const ids = Array.from(new Set(alertasCarga.map(a => a.relTecnico).filter(Boolean)));
+            const correos = Array.from(new Set(Array.from(ultimo.values()).map(u => u.usuario).filter(Boolean)));
+            const porId = new Map<string, string>();
+            const porCorreo = new Map<string, string>();
+            if (ids.length > 0) {
+              const { data: p1 } = await supabase.from('perfiles').select('id_usuario, nombre').in('id_usuario', ids);
+              (p1 || []).forEach((p: any) => porId.set(p.id_usuario, p.nombre));
+            }
+            if (correos.length > 0) {
+              const { data: p2 } = await supabase.from('perfiles').select('email, nombre').in('email', correos);
+              (p2 || []).forEach((p: any) => porCorreo.set(p.email, p.nombre));
+            }
+            for (const a of alertasCarga) {
+              const u = ultimo.get(a.relacionada);
+              a.relComentario = u?.comentario || '';
+              a.relTecnico = (u?.usuario && porCorreo.get(u.usuario)) || porId.get(a.relTecnico) || '';
+            }
+          }
+        } catch (err) {
+          console.error('No se pudo completar el contexto de las alertas:', err);
         }
-        const listar = (items: string[]) =>
-          items.slice(0, 8).join('\n   ') + (items.length > 8 ? `\n   …y ${items.length - 8} más` : '');
-        const lineas: string[] = [message];
-        if (resumenPosibles.length > 0) {
-          lineas.push(`⚠ ${resumenPosibles.length} posible(s) duplicada(s) (12137 + enmallamiento, contrato cerrado hace 2-3 semanas):\n   ${listar(resumenPosibles)}`);
-        }
-        if (resumenDobles.length > 0) {
-          lineas.push(`⚠ ${resumenDobles.length} orden(es) doble(s) (mismo contrato, otro número de orden):\n   ${listar(resumenDobles)}`);
-        }
-        const hayAlertas = resumenPosibles.length + resumenDobles.length > 0;
-        toast.success(lineas.join('\n'), {
-          id: 'excel-upload',
-          duration: hayAlertas ? 20000 : 4000,
-          style: { whiteSpace: 'pre-line', maxWidth: 620 },
-        });
+
+        const protegidas = formattedData.length - insertadasCount;
+        const resultadoCarga: ResultadoCarga = { nombreArchivo: file.name, nuevas: insertadasCount, existian: protegidas, otraArea: otraAreaCount, alertas: alertasCarga };
+        toast.dismiss('excel-upload');
 
         // ─── Depuración para imprimir (no bloquea la carga si algo falla) ───
         try {
@@ -656,6 +729,7 @@ export default function UploadExcelButton({ onUploadSuccess }: UploadExcelButton
         } catch (err) {
           console.error('No se pudo preparar la depuración del HTML:', err);
         }
+        setResultado(resultadoCarga);
 
       } else {
         // ─── Flujo Excel (lógica original) ─────────────────────
@@ -1041,86 +1115,155 @@ h1.SaltoDePagina, .SaltoDePagina { margin: 0; padding: 0; height: 0; line-height
 
   return (
     <div className="flex items-center gap-3">
-      {depuracion && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/50 p-4" role="dialog" aria-modal="true" aria-labelledby="depuracion-titulo">
-          <div className="bg-white rounded-[20px] shadow-2xl ring-1 ring-slate-900/5 w-full max-w-[580px] max-h-[92vh] flex flex-col overflow-hidden">
-            <div className="px-7 pt-6 pb-5 flex items-start gap-4">
-              <div aria-hidden="true" className="w-11 h-11 rounded-xl bg-blue-50 grid place-items-center shrink-0">
-                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#2563EB" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M7 9V3h10v6" /><rect x="3" y="9" width="18" height="9" rx="2" /><path d="M7 14h10v7H7z" /></svg>
+      {(resultado || depuracion) && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/45 backdrop-blur-[2px] p-4" role="dialog" aria-modal="true" aria-labelledby="carga-titulo" onMouseDown={(e) => { if (e.target === e.currentTarget) cerrarVentana(); }}>
+          <div className="bg-white rounded-3xl shadow-[0_24px_70px_rgba(15,42,92,0.28)] ring-1 ring-slate-900/5 w-full max-w-[680px] max-h-[92vh] flex flex-col overflow-hidden">
+            <div className="px-7 pt-6 pb-4 flex items-start gap-4">
+              <div aria-hidden="true" className="w-11 h-11 rounded-2xl bg-emerald-50 grid place-items-center shrink-0">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#059669" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
               </div>
               <div className="flex-1 min-w-0">
-                <h2 id="depuracion-titulo" className="text-xl font-bold text-slate-900 tracking-tight leading-tight">Listo para imprimir</h2>
-                <p className="mt-1 text-sm leading-relaxed text-slate-600">
-                  {filasOrden.length} {filasOrden.length === 1 ? 'orden' : 'órdenes'} en el archivo.{yaImpresas.length > 0 ? ' Quité las que ya se imprimieron para que no salgan repetidas.' : ' Ninguna se había impreso antes.'}
-                </p>
+                <h2 id="carga-titulo" className="text-[19px] font-semibold text-[#16294F] tracking-[-0.01em] leading-tight">Archivo cargado</h2>
+                <p className="mt-1 text-[13.5px] text-slate-500 truncate">{resultado?.nombreArchivo ?? depuracion?.nombreArchivo}{filasOrden.length > 0 ? ` · ${filasOrden.length} ${filasOrden.length === 1 ? 'orden' : 'órdenes'}` : ''}</p>
               </div>
-              <button type="button" aria-label="Cerrar" onClick={() => setDepuracion(null)} className="w-11 h-11 -mt-2 -mr-3 grid place-items-center rounded-xl hover:bg-slate-100 shrink-0">
+              <button type="button" aria-label="Cerrar" onClick={cerrarVentana} className="w-10 h-10 -mt-1 -mr-2 grid place-items-center rounded-xl hover:bg-slate-100 shrink-0">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#64748B" strokeWidth="2" strokeLinecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
               </button>
             </div>
 
-            <div className="px-7 pb-5 grid grid-cols-2 gap-3">
-              <div className="rounded-2xl bg-green-50 px-4 py-3.5">
-                <div className="text-[28px] leading-none font-bold text-green-800 tabular-nums">{filasOrden.length - yaImpresas.length}</div>
-                <div className="mt-1.5 text-[13px] font-medium text-green-800">Por imprimir</div>
-              </div>
-              <div className="rounded-2xl bg-amber-50 px-4 py-3.5">
-                <div className="text-[28px] leading-none font-bold text-amber-800 tabular-nums">{yaImpresas.length}</div>
-                <div className="mt-1.5 text-[13px] font-medium text-amber-800">Ya impresas</div>
-              </div>
-            </div>
+            <div className="flex-1 min-h-0 overflow-y-auto px-7 pb-5 space-y-6">
+              {resultado && (
+                <section aria-label="Resultado de la carga">
+                  <h3 className="text-[11.5px] font-medium uppercase tracking-[0.06em] text-slate-500">Resultado de la carga</h3>
+                  <div className="mt-2.5 grid grid-cols-3 gap-3">
+                    <div className="rounded-2xl bg-emerald-50 px-4 py-3.5">
+                      <div className="text-[26px] leading-none font-semibold text-emerald-800 tabular-nums">{resultado.nuevas}</div>
+                      <div className="mt-1.5 text-[13px] text-emerald-800">Órdenes nuevas</div>
+                    </div>
+                    <div className="rounded-2xl bg-slate-100 px-4 py-3.5">
+                      <div className="text-[26px] leading-none font-semibold text-slate-700 tabular-nums">{resultado.existian}</div>
+                      <div className="mt-1.5 text-[13px] text-slate-600">Ya existían</div>
+                    </div>
+                    <div className={`rounded-2xl px-4 py-3.5 ${resultado.otraArea > 0 ? 'bg-sky-50' : 'bg-slate-100'}`}>
+                      <div className={`text-[26px] leading-none font-semibold tabular-nums ${resultado.otraArea > 0 ? 'text-sky-800' : 'text-slate-700'}`}>{resultado.otraArea}</div>
+                      <div className={`mt-1.5 text-[13px] ${resultado.otraArea > 0 ? 'text-sky-800' : 'text-slate-600'}`}>De otra área</div>
+                    </div>
+                  </div>
+                  <p className="mt-2 text-[12.5px] text-slate-400">Las órdenes que ya existían no se modificaron.{resultado.otraArea > 0 ? ' Cambia de área en el menú para ver las de otra área.' : ''}</p>
+                </section>
+              )}
 
-            {yaImpresas.length > 0 && (
-              <>
-                <div className="border-t border-slate-200 px-7 pt-[18px] pb-1.5 flex items-baseline justify-between gap-3">
-                  <div>
-                    <div className="text-sm font-semibold text-slate-900">Ya impresas</div>
-                    <div className="text-[13px] text-slate-500 mt-0.5">Marca solo las que quieras imprimir otra vez.</div>
+              {resultado && resultado.alertas.length > 0 && (
+                <section aria-label="Órdenes por revisar">
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-[11.5px] font-medium uppercase tracking-[0.06em] text-slate-500">Revisa antes de asignar</h3>
+                    <span className="inline-flex items-center h-5 px-2 rounded-full bg-amber-100 text-amber-800 text-[12px] font-medium tabular-nums">{resultado.alertas.length}</span>
                   </div>
-                  <div className="flex gap-1 shrink-0">
-                    <button type="button" className="h-11 px-2.5 rounded-[10px] text-[13px] font-semibold text-blue-600 hover:bg-blue-50" onClick={() => setDepuracion(d => d && ({ ...d, incluir: new Set(yaImpresas.map(f => f.orden as string)) }))}>Todas</button>
-                    <button type="button" className="h-11 px-2.5 rounded-[10px] text-[13px] font-semibold text-blue-600 hover:bg-blue-50" onClick={() => setDepuracion(d => d && ({ ...d, incluir: new Set() }))}>Ninguna</button>
+                  <p className="mt-1 text-[13px] text-slate-500">Estas órdenes se cargaron, pero el contrato ya tiene otra orden. No se cerró ninguna: tú decides.</p>
+                  <ul className="mt-3 flex flex-col gap-2.5">
+                    {resultado.alertas.map(a => {
+                      const doble = a.tipo === 'DOBLE';
+                      return (
+                        <li key={a.orden} className={`rounded-2xl border px-4 py-3.5 ${doble ? 'border-red-200 bg-red-50/60' : 'border-amber-200 bg-amber-50/70'}`}>
+                          <div className="flex items-center justify-between gap-3 flex-wrap">
+                            <span className="text-[14.5px] font-medium text-slate-800 tabular-nums">Orden {a.orden}<span className="font-normal text-slate-500"> · Contrato {a.contrato}</span></span>
+                            <span className={`inline-flex items-center h-6 px-2.5 rounded-full text-[12px] font-medium whitespace-nowrap ${doble ? 'bg-red-100 text-red-800' : 'bg-amber-100 text-amber-800'}`}>{doble ? 'Orden doble' : 'Posible duplicada'}</span>
+                          </div>
+                          <p className="mt-2 text-[13.5px] leading-relaxed text-slate-700">
+                            {doble
+                              ? <>El contrato ya tiene la orden <b className="font-medium tabular-nums">{a.relacionada}</b> abierta ({a.relEstado || 'Pendiente'}). Es posible que se atienda dos veces.</>
+                              : <>El contrato ya tuvo la orden <b className="font-medium tabular-nums">{a.relacionada}</b>, cerrada efectiva <b className="font-medium">{haceDias(a.relCierre) || 'recientemente'}</b>{a.relTecnico ? <> por <b className="font-medium">{a.relTecnico}</b></> : null}. Probablemente el trabajo ya se hizo.</>}
+                          </p>
+                          {!doble && (
+                            <dl className="mt-2 grid gap-1.5 text-[13px]">
+                              {a.relTipoTrabajo && <div className="flex gap-2"><dt className="w-[118px] shrink-0 text-slate-400">Trabajo anterior</dt><dd className="text-slate-600">{a.relTipoTrabajo}</dd></div>}
+                              <div className="flex gap-2"><dt className="w-[118px] shrink-0 text-slate-400">Dijo el técnico</dt><dd className="text-slate-600 [overflow-wrap:anywhere]">{a.relComentario ? `«${corto(a.relComentario)}»` : <span className="text-slate-400">No dejó comentario al cerrar.</span>}</dd></div>
+                              {a.relObservacion && <div className="flex gap-2"><dt className="w-[118px] shrink-0 text-slate-400">Observación</dt><dd className="text-slate-600 [overflow-wrap:anywhere]">{corto(a.relObservacion)}</dd></div>}
+                            </dl>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </section>
+              )}
+
+              {depuracion && (
+                <section aria-label="Impresión">
+                  <h3 className="text-[11.5px] font-medium uppercase tracking-[0.06em] text-slate-500">Impresión</h3>
+                  <p className="mt-1 text-[13px] text-slate-500">
+                    {yaImpresas.length > 0 ? 'Quité del archivo las órdenes que ya se imprimieron para que no salgan repetidas.' : 'Ninguna orden se había impreso antes.'}
+                  </p>
+                  <div className="mt-2.5 grid grid-cols-2 gap-3">
+                    <div className="rounded-2xl bg-emerald-50 px-4 py-3.5">
+                      <div className="text-[26px] leading-none font-semibold text-emerald-800 tabular-nums">{filasOrden.length - yaImpresas.length}</div>
+                      <div className="mt-1.5 text-[13px] text-emerald-800">Por imprimir</div>
+                    </div>
+                    <div className="rounded-2xl bg-amber-50 px-4 py-3.5">
+                      <div className="text-[26px] leading-none font-semibold text-amber-800 tabular-nums">{yaImpresas.length}</div>
+                      <div className="mt-1.5 text-[13px] text-amber-800">Ya impresas</div>
+                    </div>
                   </div>
-                </div>
-                <ul className="px-7 pt-2 pb-5 flex flex-col gap-2 overflow-y-auto min-h-0 flex-1">
-                  {yaImpresas.map(f => {
-                    const marcada = depuracion.incluir.has(f.orden as string);
-                    const tag = {
-                      asig: ['Asignada', 'bg-blue-100 text-blue-800'],
-                      sin: ['Sin técnico', 'bg-slate-100 text-slate-600'],
-                      efe: ['Cerrada · Efectiva', 'bg-green-100 text-green-800'],
-                      inc: ['Cerrada · Incumplida', 'bg-red-100 text-red-800'],
-                      prog: ['Programada', 'bg-amber-100 text-amber-800'],
-                    }[f.etiqueta || 'asig'];
-                    return (
-                      <li key={f.orden as string}>
-                        <label className={`flex items-start gap-3.5 px-4 py-3.5 min-h-11 rounded-[14px] border cursor-pointer ${marcada ? 'border-blue-600 bg-blue-50' : 'border-slate-200 bg-white hover:bg-slate-50'}`}>
-                          <input type="checkbox" className="mt-px h-5 w-5 shrink-0 accent-blue-600" checked={marcada} onChange={() => alternarImpresion(f.orden as string)} aria-label={`Imprimir de nuevo la orden ${f.orden}`} />
-                          <span className="flex-1 min-w-0 flex flex-col gap-1.5">
-                            <span className="flex items-center justify-between gap-3 flex-wrap">
-                              <span className="text-[15px] font-semibold text-slate-900 tabular-nums">Orden {f.orden}{f.contrato && <span className="font-normal text-slate-500"> · Contrato {f.contrato}</span>}</span>
-                              <span className={`inline-flex items-center h-[22px] px-2.5 rounded-full text-xs font-semibold whitespace-nowrap ${tag[1]}`}>{tag[0]}</span>
-                            </span>
-                            <span className="text-[13px] leading-snug text-slate-600">{f.detalle}</span>
-                          </span>
-                        </label>
-                      </li>
-                    );
-                  })}
-                </ul>
-              </>
-            )}
+
+                  {yaImpresas.length > 0 && (
+                    <div className="mt-4">
+                      <div className="flex items-baseline justify-between gap-3">
+                        <div>
+                          <div className="text-[14px] font-medium text-slate-800">Ya impresas</div>
+                          <div className="text-[13px] text-slate-500 mt-0.5">Marca solo las que quieras imprimir otra vez.</div>
+                        </div>
+                        <div className="flex gap-1 shrink-0">
+                          <button type="button" className="h-9 px-2.5 rounded-lg text-[13px] font-medium text-[#1B3A73] hover:bg-slate-100" onClick={() => setDepuracion(d => d && ({ ...d, incluir: new Set(yaImpresas.map(f => f.orden as string)) }))}>Todas</button>
+                          <button type="button" className="h-9 px-2.5 rounded-lg text-[13px] font-medium text-[#1B3A73] hover:bg-slate-100" onClick={() => setDepuracion(d => d && ({ ...d, incluir: new Set() }))}>Ninguna</button>
+                        </div>
+                      </div>
+                      <ul className="mt-2 flex flex-col gap-2 max-h-[260px] overflow-y-auto pr-1">
+                        {yaImpresas.map(f => {
+                          const marcada = depuracion.incluir.has(f.orden as string);
+                          const tag = {
+                            asig: ['Asignada', 'bg-blue-100 text-blue-800'],
+                            sin: ['Sin técnico', 'bg-slate-100 text-slate-600'],
+                            efe: ['Cerrada · Efectiva', 'bg-green-100 text-green-800'],
+                            inc: ['Cerrada · Incumplida', 'bg-red-100 text-red-800'],
+                            prog: ['Programada', 'bg-amber-100 text-amber-800'],
+                          }[f.etiqueta || 'asig'];
+                          return (
+                            <li key={f.orden as string}>
+                              <label className={`flex items-start gap-3.5 px-4 py-3 rounded-2xl border cursor-pointer transition ${marcada ? 'border-[#1B3A73]/40 bg-[#EEF3FF]' : 'border-slate-200 bg-white hover:bg-slate-50'}`}>
+                                <input type="checkbox" className="mt-0.5 h-5 w-5 shrink-0 accent-[#1B3A73]" checked={marcada} onChange={() => alternarImpresion(f.orden as string)} aria-label={`Imprimir de nuevo la orden ${f.orden}`} />
+                                <span className="flex-1 min-w-0 flex flex-col gap-1">
+                                  <span className="flex items-center justify-between gap-3 flex-wrap">
+                                    <span className="text-[14px] font-medium text-slate-800 tabular-nums">Orden {f.orden}{f.contrato && <span className="font-normal text-slate-500"> · Contrato {f.contrato}</span>}</span>
+                                    <span className={`inline-flex items-center h-6 px-2.5 rounded-full text-[12px] font-medium whitespace-nowrap ${tag[1]}`}>{tag[0]}</span>
+                                  </span>
+                                  <span className="text-[13px] leading-snug text-slate-500">{f.detalle}</span>
+                                </span>
+                              </label>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  )}
+                </section>
+              )}
+            </div>
 
             <div className="border-t border-slate-200 bg-slate-50 px-7 py-4 flex flex-wrap items-center justify-between gap-4">
               <div className="text-[13px] leading-snug text-slate-600">
-                <b className="text-slate-900 tabular-nums">{aImprimir}</b> de {filasOrden.length} se imprimirán<br />Las observaciones salen completas
+                {depuracion ? <><b className="font-medium text-slate-900 tabular-nums">{aImprimir}</b> de {filasOrden.length} se imprimirán · las observaciones salen completas</> : 'Carga terminada.'}
               </div>
               <div className="flex gap-2">
-                <button type="button" disabled={aImprimir === 0} onClick={abrirParaImprimir} className="h-11 px-4 rounded-xl border border-slate-300 bg-white text-sm font-semibold text-slate-900 hover:bg-slate-50 disabled:opacity-40">Abrir para imprimir</button>
-                <button type="button" disabled={aImprimir === 0} onClick={descargarDepurado} className="h-11 px-[18px] rounded-xl bg-blue-600 hover:bg-blue-700 text-sm font-semibold text-white inline-flex items-center gap-2 disabled:opacity-40">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 4v11M7 11l5 5 5-5M5 20h14" /></svg>
-                  Descargar HTML
-                </button>
+                <button type="button" onClick={cerrarVentana} className="h-10 px-4 rounded-xl border border-slate-200 bg-white text-[14px] font-medium text-slate-600 hover:bg-slate-50 transition active:scale-[0.98]">Cerrar</button>
+                {depuracion && (
+                  <>
+                    <button type="button" disabled={aImprimir === 0} onClick={abrirParaImprimir} className="h-10 px-4 rounded-xl border border-slate-200 bg-white text-[14px] font-medium text-slate-700 hover:bg-slate-50 transition active:scale-[0.98] disabled:opacity-40">Abrir para imprimir</button>
+                    <button type="button" disabled={aImprimir === 0} onClick={descargarDepurado} className="h-10 px-5 rounded-xl bg-[#1B3A73] hover:bg-[#244A8E] text-[14px] font-medium text-white inline-flex items-center gap-2 shadow-[0_1px_2px_rgba(15,42,92,0.25)] transition active:scale-[0.98] disabled:opacity-40">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 4v11M7 11l5 5 5-5M5 20h14" /></svg>
+                      Descargar HTML
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           </div>

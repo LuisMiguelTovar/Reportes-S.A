@@ -5,6 +5,7 @@ import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react'
 import { supabase } from '@/lib/supabase';
 import { useAuth } from '@/contexts/AuthContext';
 import UploadExcelButton from '@/components/UploadExcelButton';
+import ContextoOrdenRelacionada from '@/components/ContextoOrdenRelacionada';
 import { useArea } from '@/components/AreaProvider';
 import {
   EVENTO_SMARTFLEX,
@@ -1860,7 +1861,7 @@ export default function DespachoTableClient() {
               {conteoDuplicadas === 1 ? '1 orden posible duplicada' : `${conteoDuplicadas} órdenes posibles duplicadas`}
             </p>
             <p style={{ margin: '2px 0 0', fontSize: 13, color: '#7F1D1D' }}>
-              Tipo 12137, «enmallamiento» y contrato gestionado hace 14 a 21 días. No se cierran solas: tú decides.
+              Tipo 12137, «enmallamiento» y una orden del mismo contrato cerrada efectiva en las últimas 3 semanas. No se cierran solas: tú decides.
             </p>
           </div>
           <button
@@ -2558,7 +2559,8 @@ export default function DespachoTableClient() {
                       <td colSpan={mostrarAlerta ? 15 : 14} style={{ padding: '0 20px 14px 56px' }}>
                         <div className="flex flex-wrap items-center gap-3">
                           <p className="mr-auto text-[13px] leading-relaxed text-[#7F1D1D]" style={{ maxWidth: 760 }}>
-                            Parece repetir la orden <b>#{relDup}</b>, gestionada hace 2 a 3 semanas en el mismo contrato. Tipo 12137 y la observación dice «enmallamiento».
+                            Parece repetir la orden <b>#{relDup}</b>, cerrada efectiva en las últimas 3 semanas en el mismo contrato. Tipo 12137 y la observación dice «enmallamiento».
+                            <ContextoOrdenRelacionada relacionada={String(relDup)} />
                           </p>
                           <button
                             type="button"
@@ -2893,7 +2895,7 @@ export default function DespachoTableClient() {
                 >
                   <p style={{ margin: 0, fontSize: '13px', fontWeight: 600, lineHeight: 1.5 }}>
                     {reporteOrden.alerta_orden === 'POSIBLE_DUPLICADA'
-                      ? `Posible duplicada: el contrato ${reporteOrden.contrato} tuvo la orden ${String(reporteOrden.orden_relacionada || '')} cerrada hace 2-3 semanas (tipo 12137, enmallamiento). Probablemente ya se atendió.`
+                      ? `Posible duplicada: el contrato ${reporteOrden.contrato} tuvo la orden ${String(reporteOrden.orden_relacionada || '')} cerrada en las últimas 3 semanas (tipo 12137, enmallamiento). Probablemente ya se atendió.`
                       : `Orden doble: el contrato ${reporteOrden.contrato} ya tiene la orden ${String(reporteOrden.orden_relacionada || '')}.`}
                   </p>
                   {reporteOrden.alerta_orden === 'POSIBLE_DUPLICADA' && (reporteOrden.estado === 'Pendiente' || reporteOrden.estado === 'Programada') && (

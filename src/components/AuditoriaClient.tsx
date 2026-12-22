@@ -4,6 +4,7 @@ import { ESCALA_PANEL } from '@/lib/escala';
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import * as XLSX from 'xlsx';
 import { supabase } from '@/lib/supabase';
+import ContextoOrdenRelacionada from '@/components/ContextoOrdenRelacionada';
 import JSZip from 'jszip';
 import { saveAs } from 'file-saver';
 import EquipoTrabajoEditor from '@/components/EquipoTrabajoEditor';
@@ -2367,12 +2368,15 @@ export default function AuditoriaClient() {
                 const texto = alerta === 'DUPLICADA_CERRADA'
                   ? `Cerrada como duplicada de la orden #${rel}`
                   : alerta === 'POSIBLE_DUPLICADA'
-                    ? `Posible duplicada: el contrato ${reporteOrden.contrato} tuvo la orden ${rel} cerrada hace 2-3 semanas. Probablemente ya se atendió.`
+                    ? `Posible duplicada: el contrato ${reporteOrden.contrato} tuvo la orden ${rel} cerrada en las últimas 3 semanas. Probablemente ya se atendió.`
                     : `Orden doble: el contrato ${reporteOrden.contrato} ya tiene la orden ${rel}.`;
                 return (
                   <div role="status" style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '12px 16px', borderRadius: 12, flexShrink: 0, background: rojo ? '#FEF2F2' : '#FFF7ED', border: `1px solid ${rojo ? '#FECACA' : '#FED7AA'}`, color: rojo ? '#991B1B' : '#9A3412', fontSize: 13, fontWeight: 600, lineHeight: 1.5 }}>
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0 }}><path d="M12 3l10 18H2z" /><path d="M12 10v5M12 18h.01" /></svg>
-                    {texto}
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      {texto}
+                      {(alerta === 'POSIBLE_DUPLICADA' || alerta === 'DOBLE') && rel ? <ContextoOrdenRelacionada relacionada={rel} /> : null}
+                    </div>
                   </div>
                 );
               })() : null}
