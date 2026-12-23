@@ -15,6 +15,7 @@ type Origen = 'regla' | 'claude' | 'admin';
 
 type OrdenRec = {
   orden_trabajo: string;
+  fecha_recepcion?: string | null;
   contrato?: string | null;
   direccion?: string | null;
   barrio?: string | null;
@@ -42,7 +43,14 @@ type CasoDB = {
   motivo?: Motivo | null;
   motivo_origen?: Origen | null;
   motivo_evidencia?: string | null;
+  ia_estado?: string | null;
+  ia_pausada?: boolean | null;
+  ia_urgente?: boolean | null;
+  ia_motivo_traspaso?: string | null;
 };
+
+type AgenteCfg = { activo: boolean; whatsapp_conectado: boolean; motivos: string[] };
+const IA_TRABAJANDO = ['pendiente_envio', 'esperando_respuesta', 'conversando', 'cita_lista'];
 
 type Contacto = { nombre: string; autorizado: string; atendio: string; telefonos: string[]; etiquetas: Record<string, string> };
 type Cierre = { estado: string; comentario: string; causal: string; fecha: string; usuario: string };
@@ -60,7 +68,7 @@ type Fila = {
   estado: EstadoCaso;
 };
 
-type Mensaje = { id: string; tipo: TipoMensaje; texto: string; autor: string | null; creado_en: string };
+type Mensaje = { id: string; tipo: TipoMensaje; texto: string; autor: string | null; creado_en: string; telefono?: string | null };
 type Tecnico = { id_usuario: string; nombre: string };
 type HistItem = { estado: string; comentario: string | null; fecha: string; quien: string };
 
@@ -278,9 +286,13 @@ export default function RecuperacionClient() {
   const [filtro, setFiltro] = useState<Filtro>('activos');
   const [seleccion, setSeleccion] = useState<string | null>(null);
   const [verAntiguas, setVerAntiguas] = useState(false);
+  const [verSinRecepcion, setVerSinRecepcion] = useState(false);
+  const [agente, setAgente] = useState<AgenteCfg | null>(null);
   const [filtroMotivo, setFiltroMotivo] = useState<FiltroMotivo>('recuperables');
   const [telSel, setTelSel] = useState('');
   const [telLlamada, setTelLlamada] = useState('');
+  const [telEntrante, setTelEntrante] = useState('');
+  const [filtroNum, setFiltroNum] = useState('');
   const [nuevoTel, setNuevoTel] = useState<null | { numero: string; etiqueta: string }>(null);
   const [cierreModal, setCierreModal] = useState<null | 'sin_respuesta' | 'descartada'>(null);
   const [cierreMotivo, setCierreMotivo] = useState('');
@@ -314,12 +326,14 @@ export default function RecuperacionClient() {
   const cargar = useCallback(async () => {
     setCargando(true);
     const desde = new Date(Date.now() - 90 * 86400000).toISOString();
-    const COLS = 'orden_trabajo, contrato, direccion, barrio, localidad, telefono, nombre_usuario, estado, id_tecnico_asignado, observacion_solicitud, descripcion_del_trabajo, fecha_cierre';
+    const COLS = 'orden_trabajo, fecha_recepcion, contrato, direccion, barrio, localidad, telefono, nombre_usuario, estado, id_tecnico_asignado, observacion_solicitud, descripcion_del_trabajo, fecha_cierre';
 
-    const [canc, casosRes] = await Promise.all([
+    const [canc, casosRes, cfgRes] = await Promise.all([
       supabase.from('ordenes').select(COLS).eq('area', area).eq('estado', 'Cancelada').gte('fecha_cierre', desde).order('fecha_cierre', { ascending: false }).limit(1500),
       supabase.from('recuperacion_casos').select('*').limit(3000),
+      supabase.from('recuperacion_agente_config').select('activo, whatsapp_conectado, motivos').eq('id', 1).maybeSingle(),
     ]);
+    setAgente(cfgRes.error || !cfgRes.data ? null : (cfgRes.data as AgenteCfg));
 
     const casos = new Map<string, CasoDB>();
     let faltan = false;
@@ -409,9 +423,15 @@ export default function RecuperacionClient() {
   const filaSel = useMemo(() => filas.find((f) => f.orden.orden_trabajo === seleccion) ?? null, [filas, seleccion]);
 
   const cargarMensajes = useCallback(async (ot: string) => {
-    const { data, error } = await supabase
-      .from('recuperacion_mensajes').select('id, tipo, texto, autor, creado_en').eq('orden_trabajo', ot).order('creado_en', { ascending: true });
-    if (!error && data) setMensajes(data as Mensaje[]); else setMensajes([]);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let res: { data: any[] | null; error: unknown } = await supabase
+      .from('recuperacion_mensajes').select('id, tipo, texto, autor, creado_en, telefono').eq('orden_trabajo', ot).order('creado_en', { ascending: true });
+    if (res.error) {
+      // Aún no existe la columna "telefono": se lee igual, sin el número.
+      res = await supabase
+        .from('recuperacion_mensajes').select('id, tipo, texto, autor, creado_en').eq('orden_trabajo', ot).order('creado_en', { ascending: true });
+    }
+    if (!res.error && res.data) setMensajes(res.data as Mensaje[]); else setMensajes([]);
   }, []);
 
   const cargarHistorial = useCallback(async (ot: string) => {
@@ -433,6 +453,8 @@ export default function RecuperacionClient() {
     if (!filaSel) return;
     setTelSel(filaSel.contacto.telefonos.find(esMovil) ?? '');
     setTelLlamada(filaSel.contacto.telefonos[0] ?? '');
+    setTelEntrante(filaSel.contacto.telefonos.find(esMovil) ?? '');
+    setFiltroNum('');
     setNuevoTel(null);
     // El primer mensaje ya queda redactado: solo hay que revisarlo y enviarlo.
     if (filaSel.estado === 'nuevo') setTextoMsg(plantillaWa(filaSel));
@@ -481,8 +503,18 @@ export default function RecuperacionClient() {
     return true;
   };
 
-  const registrarMensaje = async (ot: string, tipo: TipoMensaje, texto: string) => {
-    const { error } = await supabase.from('recuperacion_mensajes').insert({ orden_trabajo: ot, tipo, texto, autor: user?.email ?? null });
+  const registrarMensaje = async (ot: string, tipo: TipoMensaje, texto: string, telefono?: string | null) => {
+    const base = { orden_trabajo: ot, tipo, texto, autor: user?.email ?? null };
+    if (!telefono) {
+      const { error } = await supabase.from('recuperacion_mensajes').insert(base);
+      return !error;
+    }
+    let { error } = await supabase.from('recuperacion_mensajes').insert({ ...base, telefono });
+    if (error && (error.code === '42703' || error.code === 'PGRST204' || /telefono/i.test(error.message ?? ''))) {
+      // Falta la columna: se guarda igual, sin el número, y se avisa una vez.
+      toast.error('Falta ejecutar recuperacion_4.sql para guardar a qué número va cada mensaje.', { id: 'falta-sql-4' });
+      ({ error } = await supabase.from('recuperacion_mensajes').insert(base));
+    }
     return !error;
   };
 
@@ -511,7 +543,8 @@ export default function RecuperacionClient() {
       cambios.responsable = user?.email ?? null;
     }
     const okCaso = await guardarCaso(ot, cambios, caso);
-    const okMsg = okCaso && (await registrarMensaje(ot, esCall ? 'nota' : (modo as TipoMensaje), texto));
+    const numeroMsg = esCall ? telLlamada : modo === 'saliente' ? telSel : modo === 'entrante' ? telEntrante : '';
+    const okMsg = okCaso && (await registrarMensaje(ot, esCall ? 'nota' : (modo as TipoMensaje), texto, numeroMsg || null));
     setGuardando(false);
     if (okCaso && okMsg) {
       if (modo === 'saliente') setTextoMsg(''); else { setTextoInterno(''); setModalInterno(null); }
@@ -595,11 +628,11 @@ export default function RecuperacionClient() {
       lineas.push('No se alcanzó a enviar ningún mensaje al usuario.');
     } else {
       lineas.push(`Se enviaron ${sal.length} ${sal.length === 1 ? 'mensaje' : 'mensajes'} por WhatsApp${tels.length ? ` (${tels.join(' / ')})` : ''}:`);
-      sal.forEach((m, i) => lineas.push(`   ${i + 1}) ${fechaCompleta(m.creado_en)}${m.autor ? ` — ${nombreDeCorreo(m.autor)}` : ''}: «${m.texto.trim().slice(0, 160)}»`));
+      sal.forEach((m, i) => lineas.push(`   ${i + 1}) ${fechaCompleta(m.creado_en)}${m.telefono ? ` — al ${formatoTel(m.telefono)}` : ''}${m.autor ? ` — ${nombreDeCorreo(m.autor)}` : ''}: «${m.texto.trim().slice(0, 160)}»`));
     }
     lineas.push(ent.length === 0
       ? 'Respuestas del usuario: ninguna.'
-      : `Respuestas del usuario: ${ent.length}. ${ent.map((m) => `${fechaCompleta(m.creado_en)}: «${m.texto.trim().slice(0, 160)}»`).join(' · ')}`);
+      : `Respuestas del usuario: ${ent.length}. ${ent.map((m) => `${fechaCompleta(m.creado_en)}${m.telefono ? ` (desde el ${formatoTel(m.telefono)})` : ''}: «${m.texto.trim().slice(0, 160)}»`).join(' · ')}`);
     if (llamadas.length) {
       lineas.push(`Gestión telefónica adicional: ${llamadas.length} ${llamadas.length === 1 ? 'llamada' : 'llamadas'}:`);
       llamadas.forEach((m, i) => lineas.push(`   ${i + 1}) ${fechaCompleta(m.creado_en)}${m.autor ? ` — ${nombreDeCorreo(m.autor)}` : ''}: ${m.texto.replace(/^Llamada al /, 'llamada al ')}`));
@@ -707,10 +740,39 @@ export default function RecuperacionClient() {
   // ── Derivados ──────────────────────────────────────────────────────────
   const MAX_DIAS = 30;
   const antiguas = useMemo(() => filas.filter((f) => Date.now() - new Date(f.cerradaEn).getTime() > MAX_DIAS * 86400000 && !f.caso).length, [filas]);
-  const base = useMemo(
-    () => (verAntiguas ? filas : filas.filter((f) => f.caso || Date.now() - new Date(f.cerradaEn).getTime() <= MAX_DIAS * 86400000)),
+  // Solo se gestionan las órdenes ya recepcionadas (el técnico entregó el físico y cerró su ciclo).
+  // Los casos que ya están en gestión se muestran siempre.
+  const sinRecepcion = useMemo(
+    () => filas.filter((f) => !f.caso && !f.orden.fecha_recepcion && (verAntiguas || Date.now() - new Date(f.cerradaEn).getTime() <= MAX_DIAS * 86400000)).length,
     [filas, verAntiguas],
   );
+  const base = useMemo(
+    () => filas.filter((f) => (verAntiguas || f.caso || Date.now() - new Date(f.cerradaEn).getTime() <= MAX_DIAS * 86400000) && (verSinRecepcion || f.caso || !!f.orden.fecha_recepcion)),
+    [filas, verAntiguas, verSinRecepcion],
+  );
+
+  // Casos que el agente de WhatsApp puede tomar: recepcionados, motivo «inmueble solo» o «no contestó», con celular y sin gestión previa.
+  const motivosIA = agente?.motivos?.length ? agente.motivos : ['inmueble_solo', 'no_contesto'];
+  const elegibleIA = (f: Fila) =>
+    motivosIA.includes(f.motivo) && !!f.orden.fecha_recepcion && (!f.caso || f.caso.estado === 'nuevo') && !f.caso?.ia_pausada && f.contacto.telefonos.some(esMovil);
+  const elegiblesIA = base.filter(elegibleIA).length;
+
+  const alternarAgente = async () => {
+    if (!agente?.whatsapp_conectado) return;
+    const nuevo = !agente.activo;
+    const { error } = await supabase.from('recuperacion_agente_config').update({ activo: nuevo, actualizado_en: new Date().toISOString(), actualizado_por: user?.email ?? null }).eq('id', 1);
+    if (error) { toast.error('No se pudo cambiar el agente. Solo un administrador puede hacerlo.'); return; }
+    setAgente({ ...agente, activo: nuevo });
+    toast.success(nuevo ? 'Agente encendido.' : 'Agente apagado: no enviará nada.');
+  };
+
+  const cambiarAgenteEnCaso = async (f: Fila, pausar: boolean) => {
+    const ok = await guardarCaso(f.orden.orden_trabajo, { ia_pausada: pausar, ia_estado: pausar ? 'pausada' : 'esperando_respuesta' }, f.caso);
+    if (!ok) return;
+    await registrarMensaje(f.orden.orden_trabajo, 'nota', pausar ? 'Tomaste el caso: el agente de WhatsApp quedó en pausa.' : 'Devolviste el caso al agente de WhatsApp.');
+    await cargarMensajes(f.orden.orden_trabajo);
+    await cargar();
+  };
 
   const conteo = useMemo(() => {
     const c = { activos: 0, accion: 0, propuesta: 0, contactando: 0, nuevo: 0, finalizados: 0, recuperadasMes: 0 };
@@ -770,17 +832,16 @@ export default function RecuperacionClient() {
   ];
 
   const plantillaWa = (f: Fila) => {
-    const causa: Record<Motivo, string> = {
-      inmueble_solo: 'no había nadie en el inmueble',
-      no_contesto: 'no logramos comunicarnos con usted',
-      reprogramar: 'usted nos indicó que necesitaba otra fecha',
-      dato_errado: 'no pudimos ubicar la dirección o comunicarnos con usted',
-      terceros: 'no se pudo completar',
-      pospone: 'no se pudo completar',
-      desiste: 'no se pudo completar',
-      revisar: 'no se pudo completar',
+    const hecho: Partial<Record<Motivo, string>> = {
+      inmueble_solo: 'estuvimos en su domicilio para realizar una visita técnica, pero no fue posible encontrarle',
+      no_contesto: 'intentamos comunicarnos con usted para realizar una visita técnica, pero no fue posible',
+      reprogramar: 'quedó pendiente su visita técnica, según usted nos indicó',
+      dato_errado: 'no logramos ubicar su domicilio para realizar una visita técnica',
     };
-    return `Hola${f.contacto.nombre ? ` ${titulo(f.contacto.nombre).split(' ')[0]}` : ''}, le escribimos de HLGAS SAS. Su visita de gas no se pudo realizar porque ${causa[f.motivo]}. ¿Desea reagendarla? Cuéntenos qué día y en qué franja le queda mejor.`;
+    const fechaCierre = new Date(f.cerradaEn);
+    const fmt = (d: Date) => d.toLocaleDateString('es-CO', { timeZone: 'America/Bogota', day: 'numeric', month: 'long' });
+    const cuando = fmt(fechaCierre) === fmt(new Date()) ? 'Hoy' : `El pasado ${fmt(fechaCierre)}`;
+    return `¡Buen día! Le contactamos de Gases de Occidente, contratista HLGAS. ${cuando} ${hecho[f.motivo] ?? 'no pudimos realizar su visita técnica'}. ¿Aún desea recibir nuestra visita? Con gusto podemos coordinarla según su disponibilidad.`;
   };
 
   // Mientras no esté conectada la API de WhatsApp, el mensaje se abre en WhatsApp Web ya escrito y se deja registrado aquí.
@@ -795,13 +856,12 @@ export default function RecuperacionClient() {
   };
 
   const mensajesRapidos = (f: Fila): { label: string; texto: string }[] => {
-    const nombre = f.contacto.nombre ? ` ${titulo(f.contacto.nombre).split(' ')[0]}` : '';
     const dir = `${titulo(f.orden.direccion)}${f.orden.barrio ? `, ${titulo(sinCodigo(f.orden.barrio))}` : ''}`;
     return [
       { label: 'Reagendar visita', texto: plantillaWa(f) },
-      { label: 'Confirmar dirección', texto: `Hola${nombre}, le escribimos de HLGAS SAS para confirmar la dirección de su visita de gas: ${dir}. ¿Es correcta? Si no lo es, indíquenos la dirección y un teléfono de contacto.` },
-      { label: 'Pedir franja', texto: `Hola${nombre}, para reagendar su visita de gas necesitamos saber qué día y en qué franja puede atendernos: mañana (8 a. m. – 12 m.) o tarde (12 m. – 5 p. m.).` },
-      { label: 'Recordatorio', texto: `Hola${nombre}, le recordamos que tenemos pendiente reagendar su visita de gas de HLGAS SAS. ¿Podemos programarla esta semana?` },
+      { label: 'Confirmar dirección', texto: `¡Buen día! Le contactamos de Gases de Occidente, contratista HLGAS. Para dejar lista su visita técnica, ¿nos confirma si la dirección es ${dir}? Si no, con gusto nos indica la correcta. ¡Gracias!` },
+      { label: 'Pedir franja', texto: `¡Buen día! Con gusto programamos su visita. ¿Qué día le queda mejor y en qué franja: en la mañana (8:00 a. m. a 12:00 m.) o en la tarde (12:00 m. a 4:00 p. m.)? Es una hora aproximada de llegada y el técnico le avisará antes de llegar. ¡Gracias!` },
+      { label: 'Recordatorio', texto: `¡Buen día! Le contactamos de Gases de Occidente, contratista HLGAS, para recordarle con gusto que sigue pendiente coordinar su visita técnica. Cuando le quede bien, cuéntenos qué día y horario le sirve. ¡Gracias por su paciencia!` },
     ];
   };
 
@@ -878,6 +938,9 @@ export default function RecuperacionClient() {
     return new Date(iso).toLocaleDateString('es-CO', { timeZone: 'America/Bogota', day: 'numeric', month: 'long' });
   };
 
+  const numerosConv = Array.from(new Set(mensajes.map((m) => m.telefono).filter((t): t is string => !!t)));
+  const mensajesVis = filtroNum ? mensajes.filter((m) => m.telefono === filtroNum) : mensajes;
+
   const itemLista = (f: Fila) => {
     const sel = f.orden.orden_trabajo === seleccion;
     const atencion = f.estado === 'respondio';
@@ -900,6 +963,16 @@ export default function RecuperacionClient() {
           <span className="mt-2 flex items-center gap-2 flex-wrap">
             {pillMotivo(f.motivo)}
             {f.estado !== 'nuevo' && pill(f.estado)}
+            {f.caso?.ia_urgente && <span className="px-2 py-0.5 rounded-full bg-red-50 text-[12px] font-medium text-red-700">Urgente</span>}
+            {f.caso?.ia_estado === 'pasar_admin' ? (
+              <span className="px-2 py-0.5 rounded-full bg-amber-50 text-[12px] font-medium text-amber-800">Te toca a ti</span>
+            ) : f.caso?.ia_pausada ? (
+              <span className="px-2 py-0.5 rounded-full bg-slate-100 text-[12px] text-slate-500">Agente en pausa</span>
+            ) : IA_TRABAJANDO.includes(f.caso?.ia_estado ?? '') ? (
+              <span className="px-2 py-0.5 rounded-full bg-[#E6F4EA] text-[12px] font-medium text-[#1E7B3A]">Agente gestionando</span>
+            ) : elegibleIA(f) ? (
+              <span className="px-2 py-0.5 rounded-full bg-[#EEF3FB] text-[12px] text-[#31507F]">Para el agente</span>
+            ) : null}
             {!f.contacto.telefonos.some(esMovil) && <span className="text-[12px] text-slate-400">sin celular</span>}
             {gestion && <span className="text-[12px] text-slate-400 truncate">{gestion}</span>}
             {!f.caso && quedan <= 10 && quedan >= 0 && <span className="text-[12px] text-amber-700">Quedan {quedan} d</span>}
@@ -942,6 +1015,30 @@ export default function RecuperacionClient() {
         </div>
       </div>
 
+      <div className="rounded-2xl border border-slate-200 bg-white px-5 py-3 flex items-center gap-4 flex-wrap">
+        <span className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 ${agente?.activo ? 'bg-[#E6F4EA] text-[#1E7B3A]' : 'bg-slate-100 text-slate-400'}`} aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="4" y="8" width="16" height="11" rx="3" /><path d="M12 4v4M9 13h.01M15 13h.01M9.5 16.2c1.4.9 3.6.9 5 0" /></svg>
+        </span>
+        <div className="min-w-0 flex-1">
+          <p className="text-[14.5px] font-medium text-slate-800">Agente de WhatsApp <span className="font-normal text-slate-400">· Gases de Occidente, contratista HLGAS</span></p>
+          <p className="text-[13px] text-slate-500">
+            {agente === null
+              ? 'Falta ejecutar recuperacion_5.sql en Supabase para configurarlo.'
+              : !agente.whatsapp_conectado
+                ? 'Aún sin conectar con WhatsApp. Atenderá solo «inmueble solo» y «no contestó» de órdenes recepcionadas.'
+                : agente.activo
+                  ? 'Encendido. Escribe de lunes a sábado en horario permitido y te pasa los casos que necesitan tu decisión.'
+                  : 'Apagado. No enviará ningún mensaje.'}
+          </p>
+        </div>
+        <span className="text-[13px] text-slate-500 tabular-nums"><span className="text-[18px] font-medium text-[#16294F]">{elegiblesIA}</span> {elegiblesIA === 1 ? 'caso listo' : 'casos listos'} para el agente</span>
+        <button type="button" onClick={alternarAgente} disabled={!agente?.whatsapp_conectado}
+          title={agente?.whatsapp_conectado ? '' : 'Disponible cuando WhatsApp esté conectado'}
+          className={`h-9 px-4 rounded-xl text-[13.5px] font-medium transition active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed ${agente?.activo ? 'bg-white ring-1 ring-slate-300 text-slate-700 hover:bg-slate-50' : 'bg-[#1B3A73] text-white hover:bg-[#16305F]'}`}>
+          {agente?.activo ? 'Apagar agente' : 'Encender agente'}
+        </button>
+      </div>
+
       {sinTablas && (
         <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-[13.5px] text-amber-900">
           Falta crear las tablas de seguimiento. Ejecuta <span className="font-semibold">recuperacion.sql</span> en el editor SQL de Supabase; mientras tanto la lista se ve, pero no se puede guardar nada.
@@ -981,11 +1078,18 @@ export default function RecuperacionClient() {
           </div>
           <div className="border-t border-slate-200 bg-[#E1E8F1] px-4 py-2 text-[12.5px] text-slate-600 flex items-center justify-between gap-3">
             <span className="tabular-nums">{visibles.length} {visibles.length === 1 ? 'caso' : 'casos'} · más recientes primero{reSolicitadas > 0 ? ` · ${reSolicitadas} ya re-solicitadas (ocultas)` : ''}</span>
-            {antiguas > 0 && (
-              <button type="button" onClick={() => setVerAntiguas((v) => !v)} className="font-medium text-[#0F2A5C] hover:underline">
-                {verAntiguas ? 'Ocultar' : 'Ver'} {antiguas} de más de {MAX_DIAS} d
-              </button>
-            )}
+            <span className="flex flex-col items-end gap-0.5">
+              {(sinRecepcion > 0 || verSinRecepcion) && (
+                <button type="button" onClick={() => setVerSinRecepcion((v) => !v)} className="font-medium text-[#0F2A5C] hover:underline" title="Solo se gestionan las órdenes recepcionadas: el técnico ya entregó el físico y cerró su ciclo.">
+                  {verSinRecepcion ? 'Ocultar' : 'Ver'} {sinRecepcion} sin recepcionar
+                </button>
+              )}
+              {antiguas > 0 && (
+                <button type="button" onClick={() => setVerAntiguas((v) => !v)} className="font-medium text-[#0F2A5C] hover:underline">
+                  {verAntiguas ? 'Ocultar' : 'Ver'} {antiguas} de más de {MAX_DIAS} d
+                </button>
+              )}
+            </span>
           </div>
         </section>
 
@@ -1160,8 +1264,32 @@ export default function RecuperacionClient() {
                     {l}
                   </button>
                 ))}
+                {filaSel.caso && !filaSel.caso.ia_pausada && (IA_TRABAJANDO.includes(filaSel.caso.ia_estado ?? '') || filaSel.caso.ia_estado === 'pasar_admin') && (
+                  <button type="button" onClick={() => cambiarAgenteEnCaso(filaSel, true)}
+                    className="h-8 px-3 rounded-lg bg-[#FFF5C4] text-[13px] text-[#54470C] hover:bg-[#FBEDA0] active:scale-[0.98] transition">
+                    Tomar el caso (pausar agente)
+                  </button>
+                )}
+                {filaSel.caso?.ia_pausada && (
+                  <button type="button" onClick={() => cambiarAgenteEnCaso(filaSel, false)}
+                    className="h-8 px-3 rounded-lg bg-[#E6F4EA] text-[13px] text-[#1E7B3A] hover:bg-[#D3EBDA] active:scale-[0.98] transition">
+                    Devolver al agente
+                  </button>
+                )}
                 <span className="ml-auto text-[12px] text-slate-400">El usuario no ve nada de esto</span>
               </div>
+
+              {numerosConv.length >= 2 && (
+                <div className="px-5 py-2 bg-[#F8FAFC] border-b border-slate-200 flex items-center gap-2 flex-wrap" role="radiogroup" aria-label="Ver la conversación de un número">
+                  <span className="text-[12px] font-medium uppercase tracking-[0.06em] text-slate-400 mr-1">Ver</span>
+                  {[['', 'Todos los números'], ...numerosConv.map((t) => [t, `${formatoTel(t)}${filaSel.contacto.etiquetas[t] ? ` · ${filaSel.contacto.etiquetas[t]}` : ''}`])].map(([v, l]) => (
+                    <button key={v || 'todos'} type="button" role="radio" aria-checked={filtroNum === v} onClick={() => setFiltroNum(v)}
+                      className={`h-8 px-3 rounded-full text-[13px] tabular-nums transition active:scale-[0.97] ${filtroNum === v ? 'bg-[#E3EAF7] text-[#16294F] font-medium ring-1 ring-[#C9D6EE]' : 'bg-white text-slate-600 ring-1 ring-slate-200 hover:text-slate-900'}`}>
+                      {l}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               <div className="flex-1 min-h-0 overflow-auto scroll-fino px-6 py-4" style={{ backgroundColor: '#EFEAE2', backgroundImage: 'radial-gradient(rgba(11,20,26,0.045) 1.2px, transparent 1.2px)', backgroundSize: '20px 20px' }}>
                 <div className="mx-auto max-w-[760px] min-h-full flex flex-col gap-1.5">
@@ -1171,8 +1299,8 @@ export default function RecuperacionClient() {
                       <p className="mt-1 text-[13.5px] leading-snug">Revisa el mensaje de abajo y envíalo. Lo que escribas y lo que responda el usuario quedará aquí.</p>
                     </div>
                   )}
-                  {mensajes.map((m, i) => {
-                    const nuevoDia = i === 0 || diaClave(mensajes[i - 1].creado_en) !== diaClave(m.creado_en);
+                  {mensajesVis.map((m, i) => {
+                    const nuevoDia = i === 0 || diaClave(mensajesVis[i - 1].creado_en) !== diaClave(m.creado_en);
                     const sal = m.tipo === 'saliente';
                     return (
                       <div key={m.id} className="flex flex-col">
@@ -1198,7 +1326,7 @@ export default function RecuperacionClient() {
                           <div className={`max-w-[78%] px-3.5 pt-2 pb-1.5 text-[15px] leading-[1.4] shadow-[0_1px_1px_rgba(11,20,26,0.13)] ${sal ? 'self-end bg-[#D9FDD3] text-[#111B21] rounded-xl rounded-tr-sm' : 'self-start bg-white text-[#111B21] rounded-xl rounded-tl-sm'}`}>
                             <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{m.texto}</p>
                             <p className="mt-0.5 text-[11.5px] tabular-nums text-[#667781] text-right leading-none">
-                              {horaCorta(m.creado_en)}{m.autor && sal ? ` · ${nombreDeCorreo(m.autor)}` : ''}{sal ? <span className="ml-1 text-[#53BDEB]" aria-label="Enviado">✓✓</span> : null}
+                              {m.telefono ? `${sal ? 'a' : 'desde'} ${formatoTel(m.telefono)} · ` : ''}{horaCorta(m.creado_en)}{m.autor && sal ? ` · ${nombreDeCorreo(m.autor)}` : ''}{sal ? <span className="ml-1 text-[#53BDEB]" aria-label="Enviado">✓✓</span> : null}
                             </p>
                           </div>
                         )}
@@ -1307,6 +1435,15 @@ export default function RecuperacionClient() {
                   <label className="mt-3 block text-[12.5px] text-slate-500" htmlFor="lres">Resultado</label>
                   <select id="lres" value={llamadaResultado} onChange={(e) => setLlamadaResultado(e.target.value)} className={`${campoG} rec-select mt-1`}>
                     {RESULTADOS_LLAMADA.map((r) => <option key={r.texto} value={r.texto}>{r.texto}</option>)}
+                  </select>
+                </>
+              )}
+              {modalInterno === 'entrante' && (
+                <>
+                  <label className="mt-4 block text-[12.5px] text-slate-500" htmlFor="lent">¿Desde qué número respondió?</label>
+                  <select id="lent" value={telEntrante} onChange={(e) => setTelEntrante(e.target.value)} className={`${campoG} rec-select mt-1`}>
+                    {filaSel.contacto.telefonos.map((t) => <option key={t} value={t}>{formatoTel(t)}{filaSel.contacto.etiquetas[t] ? ` · ${filaSel.contacto.etiquetas[t]}` : ''}</option>)}
+                    <option value="">No sé</option>
                   </select>
                 </>
               )}
