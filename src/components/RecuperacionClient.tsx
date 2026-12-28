@@ -140,7 +140,13 @@ const norm = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').t
 
 // Lee el comentario (y el código de causal, si existe) y decide el motivo del cierre.
 const clasificar = (comentario: string, causal: string, observacion: string): { motivo: Motivo; evidencia: string } => {
-  const texto = comentario.trim();
+  // Las líneas estructuradas de la app (Vivienda/Verificación/Llamadas/Fotos) no cuentan para clasificar:
+  // "Llamadas: … (No contestó)" no debe pisar un cierre de inmueble solo.
+  const texto = comentario
+    .split('\n')
+    .filter(l => !/^\s*(Vivienda|Verificaci[oó]n|Llamadas|Fotos)\s*:/i.test(l))
+    .join('\n')
+    .trim();
   const n = norm(texto);
   for (const r of REGLAS) {
     const m = n.match(r.re);

@@ -3,6 +3,8 @@
 import { ESCALA_PANEL } from '@/lib/escala';
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { supabase } from '@/lib/supabase';
+import { textoEfectiva } from '@/lib/comentarioEfectiva';
+import { redactarNoEjecucion } from '@/lib/comentarioNoEjecucion';
 import { useAuth } from '@/contexts/AuthContext';
 import UploadExcelButton from '@/components/UploadExcelButton';
 import ContextoOrdenRelacionada from '@/components/ContextoOrdenRelacionada';
@@ -20,6 +22,7 @@ import {
 import toast from 'react-hot-toast';
 import FiltroLista, { nombreTitulo, etiquetaTrabajo } from '@/components/FiltroLista';
 import TecnicoCombobox from '@/components/TecnicoCombobox';
+import EditorComentario from '@/components/EditorComentario';
 import ExcelColumnFilter from '@/components/ExcelColumnFilter';
 
 interface ItemReporte {
@@ -919,9 +922,25 @@ export default function DespachoTableClient() {
     // Un solo párrafo. Programada: fecha · técnico / observación atiende NOMBRE
     const fecha = new Date(entry.fecha).toLocaleDateString('es-CO', { timeZone: 'America/Bogota' });
     const esProgramada = entry.estado === 'Programada';
+    // Efectiva: redacción de reporte (servicios, cuotas y novedad del medidor)
+    if (entry.estado === 'Efectiva') {
+      navigator.clipboard.writeText(textoEfectiva({
+        fecha,
+        tecnico: entry.autor_nombre || entry.usuario,
+        comentario: entry.comentario,
+        items: itemsReporte,
+        cuotas: reporteOrden?.numero_cuotas,
+      }));
+      return;
+    }
     let observacion = (entry.comentario ?? '').replace(/\s*\n+\s*/g, ' ');
     if (esProgramada) observacion = observacion.replace(/\s*Atendido por:?\s*/gi, ' atiende ').replace(/\s{2,}/g, ' ');
     observacion = observacion.trim();
+    // Incumplida: redacción de reporte (llamadas, visita y observación; sin datos internos de la app)
+    if (entry.estado === 'Cancelada' || entry.estado === 'Incumplida') {
+      const red = redactarNoEjecucion(entry.comentario);
+      if (red) observacion = red;
+    }
     const etiquetaRotura = entry.causal_codigo === 'ROTURA' ? 'Requiere permiso de rotura · ' : '';
     let texto = `${fecha} · ${etiquetaRotura}${entry.autor_nombre || entry.usuario}`;
     if (observacion) texto += ` / ${observacion}`;
@@ -3345,6 +3364,15 @@ export default function DespachoTableClient() {
                                       <p style={{ fontSize: '13px', color: '#9CA3AF', fontStyle: 'italic', margin: 0 }}>
                                         No se registró comentario para esta actualización.
                                       </p>
+                                    )}
+                                    {entry.id && entry.comentario && (
+                                      <EditorComentario
+                                        id={entry.id}
+                                        ordenTrabajo={entry.orden_trabajo}
+                                        comentario={entry.comentario}
+                                        smartflex={entry.smartflex}
+                                        onGuardado={() => fetchHistorial(entry.orden_trabajo)}
+                                      />
                                     )}
 
                                     {fotos.length === 0 && (

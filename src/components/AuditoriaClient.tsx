@@ -4,6 +4,8 @@ import { ESCALA_PANEL } from '@/lib/escala';
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import * as XLSX from 'xlsx';
 import { supabase } from '@/lib/supabase';
+import { textoEfectiva } from '@/lib/comentarioEfectiva';
+import { redactarNoEjecucion } from '@/lib/comentarioNoEjecucion';
 import ContextoOrdenRelacionada from '@/components/ContextoOrdenRelacionada';
 import JSZip from 'jszip';
 import { saveAs } from 'file-saver';
@@ -14,6 +16,7 @@ import { useArea } from '@/components/AreaProvider';
 import { useAuth } from '@/contexts/AuthContext';
 import RecepcionModal from '@/components/RecepcionModal';
 import UnirRcModal from '@/components/UnirRcModal';
+import EditorComentario from '@/components/EditorComentario';
 import {
   EVENTO_SMARTFLEX,
   useMarcasSmartflex,
@@ -485,6 +488,17 @@ export default function AuditoriaClient() {
     const tecnico = h.autor_nombre || h.usuario;
     const badgeLabel = h.estado === 'Cancelada' ? 'Incumplida' : h.estado;
 
+    // Efectiva: redacción de reporte (servicios, cuotas y novedad del medidor)
+    if (h.estado === 'Efectiva') {
+      return textoEfectiva({
+        fecha,
+        tecnico,
+        comentario: h.comentario,
+        items: itemsReporte,
+        cuotas: reporteOrden?.numero_cuotas,
+      });
+    }
+
     // Motivo de no ejecución (solo órdenes incumplidas): "9565-Inmueble solo"
     const causalEntrada = (h.estado === 'Cancelada' || h.estado === 'Incumplida') && h.causal_codigo
       ? textoCausalObservacion(String(h.causal_codigo))
@@ -494,6 +508,11 @@ export default function AuditoriaClient() {
       let obs = String(h.comentario).replace(/\s*\n+\s*/g, ' ');
       if (h.estado === 'Programada') obs = obs.replace(/\s*Atendido por:?\s*/gi, ' atiende ').replace(/\s{2,}/g, ' ');
       obs = obs.trim();
+      // Incumplida: redacción de reporte (llamadas, visita y observación; sin datos internos de la app)
+      if (h.estado === 'Cancelada' || h.estado === 'Incumplida') {
+        const red = redactarNoEjecucion(h.comentario);
+        if (red) obs = red;
+      }
       // Programada: fecha · técnico / observación atiende NOMBRE (sin repetir el estado)
       if (h.estado === 'Programada') {
         // Fecha de la visita: la del comentario, la de la orden o, si no hay, la «Hora acordada» (dd-mm-aaaa o aaaa-mm-dd)
@@ -2822,6 +2841,15 @@ export default function AuditoriaClient() {
                                 <p style={{ margin: 0, fontSize: 14, lineHeight: 1.6, color: '#24324A', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{textoEntrada}</p>
                               ) : (
                                 <p style={{ margin: 0, fontSize: 13, color: '#64748B', fontStyle: 'italic' }}>No se registró comentario para esta actualización.</p>
+                              )}
+                              {h.id && h.comentario && (
+                                <EditorComentario
+                                  id={h.id}
+                                  ordenTrabajo={h.orden_trabajo}
+                                  comentario={h.comentario}
+                                  smartflex={h.smartflex}
+                                  onGuardado={() => fetchHistorialAuditoria(h.orden_trabajo)}
+                                />
                               )}
 
                               {h.equipo_trabajo && h.equipo_trabajo.length > 0 && (
